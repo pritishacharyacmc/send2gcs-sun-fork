@@ -22,7 +22,11 @@ import google_crc32c
 import requests
 
 from auth_manager import AuthManager
-from dash_parser import fetch_and_parse_mpd, url_to_gcs_object_path
+from dash_parser import (
+    fetch_and_parse_mpd,
+    url_to_gcs_object_path,
+    urls_to_gcs_object_paths,
+)
 from database import StateDB
 from net_tuning import OptimizedHTTPAdapter, install_dns_cache
 from worker_proc import run_worker_shard
@@ -168,6 +172,15 @@ class _ActiveJobRuntime:
 
 class TransferEngine:
   """Coordinates parallel manifest parsing, downloading, GCS uploading, verification, and cleanup."""
+
+  MANIFEST_WAVE_MIN = 64
+  MANIFEST_WAVE_MAX = 256
+  TARGET_WAVE_TASKS = 150_000
+  MAX_IN_FLIGHT_TASKS = 250_000
+  PRUNE_THRESHOLD_TOTAL_FILES = 100_000
+  PRUNE_BATCH_SIZE = 100_000
+  PRUNE_TRIGGER_UPDATES = 50_000
+  TASK_IPC_BATCH_SIZE = 64
 
   def __init__(
       self,
@@ -397,44 +410,90 @@ class TransferEngine:
     os.makedirs(job_staging_dir, exist_ok=True)
 
     # Batched SQLite writer: collapses hundreds of per-file commits/sec into
-    # ~4 bulk transactions/sec so worker threads never contend on SQLite locks.
-    db_update_queue: queue.Queue[Optional[Dict[str, Any]]] = queue.Queue()
+    # bulk transactions and triggers atomic wave pruning for huge jobs.
+    db_update_queue: queue.Queue[Optional[List[Dict[str, Any]]]] = queue.Queue()
+    in_flight_cond = threading.Condition()
+    in_flight_state = {"count": 0}
+
+    def _add_in_flight(n: int) -> None:
+      if n <= 0:
+        return
+      with in_flight_cond:
+        in_flight_state["count"] += n
+
+    def _wait_in_flight_below(limit: int) -> None:
+      with in_flight_cond:
+        while in_flight_state["count"] > limit and not rt.stop_event.is_set():
+          in_flight_cond.wait(timeout=0.25)
+
+    def _enqueue_db_batch(updates: List[Dict[str, Any]]) -> None:
+      if updates:
+        db_update_queue.put(updates)
 
     def _enqueue_db_update(update: Dict[str, Any]) -> None:
-      db_update_queue.put(update)
+      db_update_queue.put([update])
 
     def _db_writer_loop() -> None:
       batch: List[Dict[str, Any]] = []
       last_flush = time.monotonic()
+      completed_since_prune = 0
+
+      def _flush_batch() -> None:
+        nonlocal completed_since_prune, last_flush
+        if not batch:
+          return
+        terminal_done = 0
+        prunable_done = 0
+        for u in batch:
+          st = u.get("status")
+          if st in ("verified", "failed"):
+            terminal_done += 1
+          if st in ("verified", "skipped"):
+            prunable_done += 1
+        self.db.batch_update_tasks(batch)
+        batch.clear()
+        last_flush = time.monotonic()
+        if terminal_done:
+          with in_flight_cond:
+            in_flight_state["count"] = max(0, in_flight_state["count"] - terminal_done)
+            in_flight_cond.notify_all()
+        completed_since_prune += prunable_done
+        if completed_since_prune >= self.PRUNE_TRIGGER_UPDATES:
+          completed_since_prune = 0
+          cur_job = self.db.get_job(job_id) or {}
+          if int(cur_job.get("total_files") or 0) >= self.PRUNE_THRESHOLD_TOTAL_FILES:
+            try:
+              self.db.prune_completed_tasks(
+                  job_id, max_rows=self.PRUNE_BATCH_SIZE
+              )
+            except Exception as exc:
+              logger.warning("Job %s: wave prune failed: %s", job_id, exc)
+
       while True:
         try:
-          item = db_update_queue.get(timeout=0.2)
-          if item is None:
-            if batch:
-              self.db.batch_update_tasks(batch)
-              batch.clear()
+          items = db_update_queue.get(timeout=0.2)
+          if items is None:
+            _flush_batch()
             return
-          batch.append(item)
+          batch.extend(items)
         except queue.Empty:
           pass
         now = time.monotonic()
-        if batch and (len(batch) >= 80 or (now - last_flush) >= 0.25):
-          self.db.batch_update_tasks(batch)
-          batch.clear()
-          last_flush = now
+        if batch and (len(batch) >= 500 or (now - last_flush) >= 0.4):
+          _flush_batch()
 
     db_writer_thread = threading.Thread(
         target=_db_writer_loop, name=f"db-batch-{job_id}", daemon=True
     )
     db_writer_thread.start()
 
-    # Background metrics sampler thread (persists speed & progress to SQLite)
+    # Background metrics sampler thread (O(1) read of incremental job row)
     metrics_stop = threading.Event()
 
     def _metrics_loop() -> None:
       while not metrics_stop.wait(2.0):
         try:
-          counts = self.db.recompute_job_counts(job_id)
+          counts = self.db.get_job(job_id) or {}
           self.db.record_metric(
               job_id,
               rt.dl_meter.bytes_per_sec(),
@@ -449,268 +508,304 @@ class TransferEngine:
     metrics_thread = threading.Thread(target=_metrics_loop, daemon=True)
     metrics_thread.start()
 
-    try:
-      # --------------------------------------------------------------
-      # Phase 1: Parse all pending MPD manifests in parallel
-      # --------------------------------------------------------------
-      pending_manifests = self.db.get_pending_manifests(job_id)
-      if pending_manifests:
-        self.db.update_job_status(job_id, "parsing")
-        parse_workers = min(16, max(1, len(pending_manifests)))
-        with concurrent.futures.ThreadPoolExecutor(
-            max_workers=parse_workers, thread_name_prefix="mpd-parse"
-        ) as pool:
-          future_map = {
-              pool.submit(
-                  fetch_and_parse_mpd,
-                  m["url"],
-                  http_session,
-                  verify_ssl,
-                  30,
-              ): m
-              for m in pending_manifests
-          }
-          for fut in concurrent.futures.as_completed(future_map):
-            if rt.stop_event.is_set():
-              break
-            m = future_map[fut]
-            try:
-              res = fut.result()
-              if res.error:
-                self.db.mark_manifest_failed(m["id"], res.error)
-              else:
-                task_pairs = [
-                    (u, url_to_gcs_object_path(u, gcs_prefix))
-                    for u in res.urls
-                ]
-                self.db.mark_manifest_parsed(
-                    m["id"], job_id, task_pairs, max_retries, res.warnings
-                )
-            except Exception as exc:
-              self.db.mark_manifest_failed(m["id"], str(exc))
-            self.db.recompute_job_counts(job_id)
+    # Persistent worker pool lazily started on first non-empty task batch
+    active_pool: Optional[Any] = None
+    parse_http_session: Optional[requests.Session] = None
 
-      if rt.stop_event.is_set():
-        self._finalize_stopped(rt)
-        return
-
-      # --------------------------------------------------------------
-      # Phase 2: Parallel Download -> Bounded Staging -> Parallel Upload -> Verify -> Delete
-      # --------------------------------------------------------------
-      self.db.update_job_status(job_id, "running")
-      pending_tasks = self.db.get_tasks_by_status(job_id, ["pending"])
-      already_downloaded = self.db.get_tasks_by_status(job_id, ["downloaded"])
-
-      # Pre-fetch existing GCS objects in bulk (single paginated list_blobs call)
-      # instead of issuing 1 GET round-trip per file!
-      existing_objects: Dict[str, Tuple[int, Optional[str]]] = {}
-      if skip_existing and pending_tasks and hasattr(gcs_client, "list_blobs"):
-        try:
-          list_prefix = f"{gcs_prefix}/" if gcs_prefix else None
-          blobs_iter = gcs_client.list_blobs(
-              bucket_name,
-              prefix=list_prefix,
-              fields="items(name,size,crc32c),nextPageToken",
-          )
-          for b in blobs_iter:
-            if rt.stop_event.is_set():
-              break
-            if b.name and (b.size or 0) > 0:
-              existing_objects[b.name] = (int(b.size or 0), b.crc32c)
-          logger.info(
-              "Job %s: pre-indexed %d existing GCS objects under prefix '%s'",
-              job_id,
-              len(existing_objects),
-              gcs_prefix,
-          )
-        except Exception as exc:
-          logger.warning(
-              "Job %s: bulk GCS listing failed (%s); continuing without skip-existing",
-              job_id,
-              exc,
-          )
-
-      # Fast-path mark any already-existing GCS objects as skipped in one batch
-      if skip_existing and existing_objects and pending_tasks:
-        remaining_pending: List[Dict[str, Any]] = []
-        skip_batch: List[Dict[str, Any]] = []
-        for t in pending_tasks:
-          hit = existing_objects.get(t["gcs_object_path"])
-          if hit is not None:
-            skip_batch.append({
-                "task_id": t["id"],
-                "status": "skipped",
-                "size_bytes": hit[0],
-                "crc32c_b64": hit[1],
-                "clear_error": True,
-                "clear_local_path": True,
-            })
-          else:
-            remaining_pending.append(t)
-        if skip_batch:
-          self.db.batch_update_tasks(skip_batch)
-          self.db.recompute_job_counts(job_id)
-        pending_tasks = remaining_pending
-
-      # Interleave pending tasks deterministically across episodes & bitrate tiers
-      # (HD video, SD video, audio) so large & small segments overlap instead of
-      # producing a bitrate-ladder sawtooth and stalling uploaders on tiny chunks.
-      if len(pending_tasks) > 1:
-        random.Random(job_id).shuffle(pending_tasks)
-
-      # Decide between multi-process execution (breaks Python GIL across cores!)
-      # and single-process execution (used for 1 worker_process or injected test fakes).
+    def _ensure_worker_pool(initial_task_count: int, total_pending_manifests: int) -> Any:
+      nonlocal active_pool
+      if active_pool is not None:
+        return active_pool
       use_multiprocess = (
           worker_procs > 1
           and not self._custom_factory
-          and len(pending_tasks) >= worker_procs * 2
+          and (
+              total_pending_manifests > 1
+              or initial_task_count >= worker_procs * 2
+          )
       )
-
       if use_multiprocess:
-        # First drain any small number of already-downloaded files in-process
-        for task in already_downloaded:
-          if rt.stop_event.is_set():
-            break
-          lp = task.get("local_path")
-          if lp and os.path.isfile(lp):
-            self._upload_verify_and_cleanup(
-                rt, task, bucket, max_retries, _enqueue_db_update
-            )
-          else:
-            _enqueue_db_update({
-                "task_id": task["id"],
-                "status": "pending",
-                "clear_local_path": True,
-            })
-            pending_tasks.append(task)
-
-        if pending_tasks and not rt.stop_event.is_set():
-          self._run_multiprocess_pool(
-              rt=rt,
-              job_id=job_id,
-              bucket_name=bucket_name,
-              auth_mode=auth_mode,
-              job_staging_dir=job_staging_dir,
-              pending_tasks=pending_tasks,
-              worker_procs=worker_procs,
-              dl_workers=dl_workers,
-              ul_workers=ul_workers,
-              max_retries=max_retries,
-              verify_ssl=verify_ssl,
-              enqueue_db=_enqueue_db_update,
-          )
-      else:
-        rt.worker_processes = 1
-        # Bounded queue caps how many files sit on local disk waiting for upload
-        max_staged = max(ul_workers * 4, 128)
-        upload_queue: queue.Queue[Optional[Dict[str, Any]]] = queue.Queue(
-            maxsize=max_staged
+        active_pool = _MultiProcessStreamingPool(
+            rt=rt,
+            cpu_monitor=self.cpu_monitor,
+            job_id=job_id,
+            bucket_name=bucket_name,
+            auth_mode=auth_mode,
+            job_staging_dir=job_staging_dir,
+            worker_procs=worker_procs,
+            dl_workers=dl_workers,
+            ul_workers=ul_workers,
+            max_retries=max_retries,
+            verify_ssl=verify_ssl,
+            ipc_batch_size=self.TASK_IPC_BATCH_SIZE,
+            enqueue_db_batch=_enqueue_db_batch,
         )
+      else:
+        active_pool = _SingleProcessStreamingPool(
+            engine=self,
+            rt=rt,
+            job_id=job_id,
+            bucket=bucket,
+            http_session=http_session,
+            job_staging_dir=job_staging_dir,
+            dl_workers=dl_workers,
+            ul_workers=ul_workers,
+            max_retries=max_retries,
+            verify_ssl=verify_ssl,
+            enqueue_db=_enqueue_db_update,
+        )
+      return active_pool
 
-        def _enqueue_for_upload(item: Dict[str, Any]) -> None:
-          while not rt.stop_event.is_set():
-            try:
-              upload_queue.put(item, timeout=0.5)
-              with rt.lock:
-                rt.staged_files += 1
-              return
-            except queue.Full:
-              continue
-
-        # Upload worker function
-        def _upload_worker() -> None:
-          while True:
-            try:
-              task = upload_queue.get(timeout=0.5)
-            except queue.Empty:
-              if rt.stop_event.is_set():
-                return
-              continue
-            if task is None:
-              upload_queue.task_done()
-              return
-            try:
-              with rt.lock:
-                rt.staged_files = max(0, rt.staged_files - 1)
-                rt.active_uploads += 1
-              self._upload_verify_and_cleanup(
-                  rt, task, bucket, max_retries, _enqueue_db_update
-              )
-            finally:
-              with rt.lock:
-                rt.active_uploads = max(0, rt.active_uploads - 1)
-              upload_queue.task_done()
-
-        # Start upload worker pool
-        upload_threads: List[threading.Thread] = []
-        for i in range(ul_workers):
-          ut = threading.Thread(
-              target=_upload_worker,
-              name=f"gcs-ul-{job_id}-{i}",
-              daemon=True,
-          )
-          ut.start()
-          upload_threads.append(ut)
-
-        # Re-enqueue any tasks already downloaded before a pause/restart
-        for task in already_downloaded:
-          if rt.stop_event.is_set():
-            break
-          lp = task.get("local_path")
+    try:
+      # --------------------------------------------------------------
+      # Step A: Drain any already-downloaded tasks from a prior pause/crash
+      # --------------------------------------------------------------
+      after_dl_id = 0
+      missing_reset_batch: List[Dict[str, Any]] = []
+      valid_staged_tasks: List[Dict[str, Any]] = []
+      while not rt.stop_event.is_set():
+        dl_page = self.db.get_tasks_page_after_id(
+            job_id, ["downloaded"], after_id=after_dl_id, limit=5000
+        )
+        if not dl_page:
+          break
+        after_dl_id = int(dl_page[-1]["id"])
+        for t in dl_page:
+          lp = t.get("local_path")
           if lp and os.path.isfile(lp):
-            _enqueue_for_upload(task)
+            valid_staged_tasks.append(t)
           else:
-            _enqueue_db_update({
-                "task_id": task["id"],
+            missing_reset_batch.append({
+                "task_id": t["id"],
                 "status": "pending",
                 "clear_local_path": True,
             })
-            pending_tasks.append(task)
 
-        # Download worker function
-        def _download_one(task: Dict[str, Any]) -> None:
-          if rt.stop_event.is_set():
-            return
-          with rt.lock:
-            rt.active_downloads += 1
-          try:
-            staged_task = self._download_task(
-                rt,
-                task,
-                http_session,
-                job_staging_dir,
-                max_retries,
-                verify_ssl,
-                _enqueue_db_update,
+      if missing_reset_batch:
+        for i in range(0, len(missing_reset_batch), 2000):
+          self.db.batch_update_tasks(missing_reset_batch[i : i + 2000])
+
+      if valid_staged_tasks and not rt.stop_event.is_set():
+        self.db.update_job_status(job_id, "running")
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(ul_workers, len(valid_staged_tasks)),
+            thread_name_prefix=f"resume-ul-{job_id}",
+        ) as resume_ul_pool:
+          futs = [
+              resume_ul_pool.submit(
+                  self._upload_verify_and_cleanup,
+                  rt,
+                  t,
+                  bucket,
+                  max_retries,
+                  _enqueue_db_update,
+              )
+              for t in valid_staged_tasks
+          ]
+          for f in concurrent.futures.as_completed(futs):
+            try:
+              f.result()
+            except Exception as exc:
+              logger.warning("Resume upload error: %s", exc)
+
+      # --------------------------------------------------------------
+      # Step B: Stream pre-existing pending tasks (bypass_parsing or resume)
+      # --------------------------------------------------------------
+      pending_manifests_count = self.db.count_pending_manifests(job_id)
+      after_pending_id = 0
+      while not rt.stop_event.is_set():
+        page = self.db.get_tasks_page_after_id(
+            job_id, ["pending"], after_id=after_pending_id, limit=50000
+        )
+        if not page:
+          break
+        after_pending_id = int(page[-1]["id"])
+        if active_pool is None:
+          self.db.update_job_status(job_id, "running")
+        page_tuples = [
+            (
+                int(t["id"]),
+                t["url"],
+                t["gcs_object_path"],
+                int(t.get("manifest_id") or 0),
             )
-            if staged_task is not None and not rt.stop_event.is_set():
-              _enqueue_for_upload(staged_task)
-          finally:
-            with rt.lock:
-              rt.active_downloads = max(0, rt.active_downloads - 1)
+            for t in page
+        ]
+        remaining = self._filter_existing_wave(
+            gcs_client=gcs_client,
+            bucket_name=bucket_name,
+            gcs_prefix=gcs_prefix,
+            skip_existing=skip_existing,
+            tasks=page_tuples,
+            rt=rt,
+            enqueue_db_batch=_enqueue_db_batch,
+        )
+        if remaining and not rt.stop_event.is_set():
+          if len(remaining) > 1:
+            random.Random(f"{job_id}-p-{after_pending_id}").shuffle(remaining)
+          _wait_in_flight_below(self.MAX_IN_FLIGHT_TASKS)
+          if rt.stop_event.is_set():
+            break
+          pool = _ensure_worker_pool(len(remaining), pending_manifests_count)
+          _add_in_flight(len(remaining))
+          pool.submit_tasks(remaining)
 
-        if pending_tasks and not rt.stop_event.is_set():
-          with concurrent.futures.ThreadPoolExecutor(
-              max_workers=dl_workers, thread_name_prefix=f"dl-{job_id}"
-          ) as dl_pool:
-            futs = [dl_pool.submit(_download_one, t) for t in pending_tasks]
-            for f in concurrent.futures.as_completed(futs):
+      # --------------------------------------------------------------
+      # Step C: Pipelined Manifest Wave Parsing -> Per-Prefix Skip -> Streaming Transfer
+      # --------------------------------------------------------------
+      if pending_manifests_count > 0 and not rt.stop_event.is_set():
+        if active_pool is None:
+          self.db.update_job_status(job_id, "parsing")
+        parse_workers = min(
+            64, max(16, dl_workers // 2), max(1, pending_manifests_count)
+        )
+        parse_http_session = requests.Session()
+        parse_adapter = OptimizedHTTPAdapter(
+            pool_connections=max(64, parse_workers + 16),
+            pool_maxsize=max(64, parse_workers + 16),
+        )
+        parse_http_session.mount("http://", parse_adapter)
+        parse_http_session.mount("https://", parse_adapter)
+        parse_http_session.headers.update({
+            "User-Agent": "DASH-VOD-GCS-Transfer/1.0",
+            "Accept-Encoding": "identity",
+        })
+
+        last_manifest_id = 0
+        wave_size = self.MANIFEST_WAVE_MIN
+        wave_idx = 0
+        running_status_set = active_pool is not None
+
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=parse_workers, thread_name_prefix="mpd-parse"
+        ) as parse_pool:
+
+          def _submit_wave(
+              batch: List[Dict[str, Any]],
+          ) -> Dict[concurrent.futures.Future, Dict[str, Any]]:
+            return {
+                parse_pool.submit(
+                    fetch_and_parse_mpd,
+                    m["url"],
+                    parse_http_session,
+                    verify_ssl,
+                    30,
+                ): m
+                for m in batch
+            }
+
+          cur_batch = self.db.get_pending_manifests_batch(
+              job_id, limit=wave_size, after_id=last_manifest_id
+          )
+          cur_futs = _submit_wave(cur_batch) if cur_batch else None
+          if cur_batch:
+            last_manifest_id = int(cur_batch[-1]["id"])
+
+          while cur_futs is not None and not rt.stop_event.is_set():
+            parsed_results: List[
+                Tuple[int, List[Tuple[str, str]], Optional[List[str]]]
+            ] = []
+            failed_results: List[Tuple[int, str]] = []
+            raw_seg_count = 0
+
+            for fut in concurrent.futures.as_completed(cur_futs):
+              if rt.stop_event.is_set():
+                for pending_fut in cur_futs:
+                  pending_fut.cancel()
+                break
+              m = cur_futs[fut]
               try:
-                f.result()
+                res = fut.result()
+                if res.error:
+                  failed_results.append((int(m["id"]), res.error))
+                else:
+                  task_pairs = urls_to_gcs_object_paths(res.urls, gcs_prefix)
+                  raw_seg_count += len(task_pairs)
+                  parsed_results.append(
+                      (int(m["id"]), task_pairs, res.warnings)
+                  )
               except Exception as exc:
-                logger.warning("Download worker unexpected error: %s", exc)
+                failed_results.append((int(m["id"]), str(exc)))
 
-        # Signal upload workers to drain and exit
-        for _ in upload_threads:
-          upload_queue.put(None)
-        for ut in upload_threads:
-          ut.join()
+            if rt.stop_event.is_set():
+              break
+
+            # Adaptive next wave size based on segments/MPD observed in this wave
+            avg_segs = max(1.0, raw_seg_count / max(1, len(cur_batch)))
+            wave_size = max(
+                16,
+                min(
+                    self.MANIFEST_WAVE_MAX,
+                    int(self.TARGET_WAVE_TASKS / avg_segs),
+                ),
+            )
+
+            # Prefetch Wave K+1 HTTP fetches while Wave K commits & transfers
+            next_batch = self.db.get_pending_manifests_batch(
+                job_id, limit=wave_size, after_id=last_manifest_id
+            )
+            if next_batch:
+              last_manifest_id = int(next_batch[-1]["id"])
+              next_futs = _submit_wave(next_batch)
+            else:
+              next_futs = None
+
+            # Backpressure before writing next wave's tasks into SQLite
+            _wait_in_flight_below(self.MAX_IN_FLIGHT_TASKS)
+            if rt.stop_event.is_set():
+              if next_futs:
+                for pf in next_futs:
+                  pf.cancel()
+              break
+
+            if failed_results:
+              self.db.mark_manifests_failed_batch(job_id, failed_results)
+            wave_tasks = (
+                self.db.mark_manifests_parsed_batch(
+                    job_id, parsed_results, max_retries
+                )
+                if parsed_results
+                else []
+            )
+
+            if wave_tasks:
+              remaining = self._filter_existing_wave(
+                  gcs_client=gcs_client,
+                  bucket_name=bucket_name,
+                  gcs_prefix=gcs_prefix,
+                  skip_existing=skip_existing,
+                  tasks=wave_tasks,
+                  rt=rt,
+                  enqueue_db_batch=_enqueue_db_batch,
+              )
+              if remaining and not rt.stop_event.is_set():
+                if not running_status_set:
+                  self.db.update_job_status(job_id, "running")
+                  running_status_set = True
+                if len(remaining) > 1:
+                  random.Random(f"{job_id}-w-{wave_idx}").shuffle(remaining)
+                pool = _ensure_worker_pool(
+                    len(remaining), pending_manifests_count
+                )
+                _add_in_flight(len(remaining))
+                pool.submit_tasks(remaining)
+
+            cur_batch = next_batch
+            cur_futs = next_futs
+            wave_idx += 1
+
+      # --------------------------------------------------------------
+      # Step D: Drain persistent worker pool & flush DB updates
+      # --------------------------------------------------------------
+      if active_pool is not None:
+        active_pool.close()
+        active_pool = None
 
       # Flush all pending batched SQLite updates before finalizing job counts
       db_update_queue.put(None)
-      db_writer_thread.join(timeout=15)
+      db_writer_thread.join(timeout=30)
 
-      # Finalize job status
+      # Finalize job status with one authoritative count recomputation
       counts = self.db.recompute_job_counts(job_id)
       self.db.record_metric(
           job_id,
@@ -741,145 +836,162 @@ class TransferEngine:
           if os.path.isdir(job_staging_dir) and not os.listdir(job_staging_dir):
             shutil.rmtree(job_staging_dir, ignore_errors=True)
     finally:
+      if active_pool is not None:
+        try:
+          active_pool.close()
+        except Exception:
+          pass
       if db_writer_thread.is_alive():
         db_update_queue.put(None)
-        db_writer_thread.join(timeout=10)
+        db_writer_thread.join(timeout=15)
       metrics_stop.set()
       metrics_thread.join(timeout=3)
+      if parse_http_session is not None:
+        parse_http_session.close()
       http_session.close()
 
-  def _run_multiprocess_pool(
+  def _filter_existing_wave(
       self,
-      rt: _ActiveJobRuntime,
-      job_id: str,
+      *,
+      gcs_client: Any,
       bucket_name: str,
-      auth_mode: str,
-      job_staging_dir: str,
-      pending_tasks: List[Dict[str, Any]],
-      worker_procs: int,
-      dl_workers: int,
-      ul_workers: int,
-      max_retries: int,
-      verify_ssl: bool,
-      enqueue_db: Callable[[Dict[str, Any]], None],
-  ) -> None:
-    """Spawn N independent worker processes to bypass the Python GIL."""
-    ctx = multiprocessing.get_context("spawn")
-    mp_stop = ctx.Event()
-    throttle_val = ctx.Value("d", 0.0)
-    event_q = ctx.Queue(maxsize=20000)
+      gcs_prefix: str,
+      skip_existing: bool,
+      tasks: List[Tuple[int, str, str, int]],
+      rt: _ActiveJobRuntime,
+      enqueue_db_batch: Callable[[List[Dict[str, Any]]], None],
+  ) -> List[Tuple[int, str, str, int]]:
+    """Filter already-present GCS objects using tight per-manifest directory prefixes."""
+    if not skip_existing or not tasks or not hasattr(gcs_client, "list_blobs"):
+      return tasks
 
-    rt.mp_stop_event = mp_stop
-    rt.worker_processes = worker_procs
-    if rt.stop_event.is_set():
-      mp_stop.set()
-      return
+    # Group paths by manifest_id so each manifest produces a tight directory prefix
+    by_manifest: Dict[int, List[str]] = {}
+    ungrouped_paths: List[str] = []
+    for _, _, gcs_path, mid in tasks:
+      if mid > 0:
+        by_manifest.setdefault(mid, []).append(gcs_path)
+      else:
+        ungrouped_paths.append(gcs_path)
 
-    dl_per_proc = max(1, math.ceil(dl_workers / worker_procs))
-    ul_per_proc = max(1, math.ceil(ul_workers / worker_procs))
+    raw_prefixes: set = set()
+    for paths in by_manifest.values():
+      common = os.path.commonprefix(paths)
+      if "/" in common:
+        pfx = common[: common.rfind("/") + 1]
+      else:
+        pfx = ""
+      if pfx:
+        raw_prefixes.add(pfx)
+      else:
+        for p in paths:
+          raw_prefixes.add(p.rsplit("/", 1)[0] + "/" if "/" in p else "")
 
-    procs: List[Any] = []
-    for i in range(worker_procs):
-      shard = pending_tasks[i::worker_procs]
-      if not shard:
-        continue
-      p = ctx.Process(
-          target=run_worker_shard,
-          args=(
-              i,
-              job_id,
-              bucket_name,
-              auth_mode,
-              job_staging_dir,
-              shard,
-              dl_per_proc,
-              ul_per_proc,
-              max_retries,
-              verify_ssl,
-              mp_stop,
-              throttle_val,
-              event_q,
-          ),
-          daemon=True,
-      )
-      p.start()
-      procs.append(p)
+    for p in ungrouped_paths:
+      raw_prefixes.add(p.rsplit("/", 1)[0] + "/" if "/" in p else "")
 
-    # Track per-worker active counts so aggregated totals are exact
-    per_worker_active: Dict[int, Tuple[int, int, int]] = {}
-    finished_workers = 0
-    expected_workers = len(procs)
-    last_cpu_check = time.monotonic()
+    # Deduplicate overlapping prefixes (remove children covered by an ancestor prefix)
+    sorted_prefixes = sorted(raw_prefixes)
+    deduped_prefixes: List[str] = []
+    for pfx in sorted_prefixes:
+      if pfx == "":
+        deduped_prefixes = [""]
+        break
+      if not deduped_prefixes or not pfx.startswith(deduped_prefixes[-1]):
+        deduped_prefixes.append(pfx)
 
+    existing_objects: Dict[str, Tuple[int, Optional[str]]] = {}
+    max_cap = 500_000
     try:
-      while finished_workers < expected_workers:
-        if rt.stop_event.is_set() and not mp_stop.is_set():
-          mp_stop.set()
+      if (
+          deduped_prefixes
+          and "" not in deduped_prefixes
+          and len(deduped_prefixes) <= max(256, len(tasks) // 4)
+      ):
+        list_lock = threading.Lock()
 
-        # Adaptive CPU Guard: check host CPU every 1s and adjust throttle delay
-        now = time.monotonic()
-        if now - last_cpu_check >= 1.0:
-          last_cpu_check = now
-          cpu_pct = self.cpu_monitor.sample()
-          limit = rt.cpu_limit_pct
-          cur_delay = float(throttle_val.value)
-          if limit < 100 and cpu_pct > limit:
-            new_delay = min(0.8, cur_delay + 0.04)
-          elif cpu_pct < max(10, limit - 8):
-            new_delay = max(0.0, cur_delay - 0.04)
-          else:
-            new_delay = cur_delay
-          throttle_val.value = new_delay
-          rt.throttle_delay_sec = new_delay
+        def _list_one(pfx: str) -> None:
+          if rt.stop_event.is_set():
+            return
+          blobs_iter = gcs_client.list_blobs(
+              bucket_name,
+              prefix=pfx,
+              fields="items(name,size,crc32c),nextPageToken",
+          )
+          local_hits: List[Tuple[str, int, Optional[str]]] = []
+          for b in blobs_iter:
+            if rt.stop_event.is_set():
+              break
+            if b.name and (b.size or 0) > 0:
+              local_hits.append((b.name, int(b.size or 0), b.crc32c))
+          if local_hits:
+            with list_lock:
+              for name, sz, crc in local_hits:
+                if len(existing_objects) >= max_cap:
+                  break
+                existing_objects[name] = (sz, crc)
 
-        # Drain available events in bursts
-        try:
-          evt = event_q.get(timeout=0.2)
-        except queue.Empty:
-          # Check if all worker processes exited unexpectedly
-          if not any(p.is_alive() for p in procs):
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(32, len(deduped_prefixes)),
+            thread_name_prefix=f"gcs-list-{rt.job_id}",
+        ) as list_pool:
+          futs = [list_pool.submit(_list_one, pfx) for pfx in deduped_prefixes]
+          for f in concurrent.futures.as_completed(futs):
+            f.result()
+      else:
+        clean_prefix = gcs_prefix.strip().strip("/")
+        list_prefix = f"{clean_prefix}/" if clean_prefix else None
+        blobs_iter = gcs_client.list_blobs(
+            bucket_name,
+            prefix=list_prefix,
+            fields="items(name,size,crc32c),nextPageToken",
+        )
+        for b in blobs_iter:
+          if rt.stop_event.is_set():
             break
-          continue
+          if b.name and (b.size or 0) > 0:
+            existing_objects[b.name] = (int(b.size or 0), b.crc32c)
+            if len(existing_objects) >= max_cap:
+              logger.warning(
+                  "Job %s: bounded skip-existing index reached %d entries",
+                  rt.job_id,
+                  max_cap,
+              )
+              break
+    except Exception as exc:
+      logger.warning(
+          "Job %s: wave GCS listing failed (%s); continuing without skip-existing",
+          rt.job_id,
+          exc,
+      )
+      return tasks
 
-        kind = evt[0]
-        if kind == "task_update":
-          enqueue_db(evt[1])
-        elif kind == "stats":
-          _, widx, dl_b, ul_b, a_dl, a_ul, stg = evt
-          if dl_b:
-            rt.dl_meter.add(dl_b)
-          if ul_b:
-            rt.ul_meter.add(ul_b)
-          per_worker_active[widx] = (a_dl, a_ul, stg)
-          with rt.lock:
-            rt.active_downloads = sum(v[0] for v in per_worker_active.values())
-            rt.active_uploads = sum(v[1] for v in per_worker_active.values())
-            rt.staged_files = sum(v[2] for v in per_worker_active.values())
-        elif kind == "worker_done":
-          finished_workers += 1
-        elif kind == "worker_error":
-          logger.error("Worker %s error: %s", evt[1], evt[2])
-          finished_workers += 1
-    finally:
-      mp_stop.set()
-      # Drain remaining queued task updates so none are lost
-      while True:
-        try:
-          evt = event_q.get_nowait()
-          if evt[0] == "task_update":
-            enqueue_db(evt[1])
-        except queue.Empty:
-          break
-      for p in procs:
-        p.join(timeout=10)
-        if p.is_alive():
-          p.terminate()
-      rt.mp_stop_event = None
-      rt.throttle_delay_sec = 0.0
-      with rt.lock:
-        rt.active_downloads = 0
-        rt.active_uploads = 0
-        rt.staged_files = 0
+    if not existing_objects:
+      return tasks
+
+    remaining: List[Tuple[int, str, str, int]] = []
+    skip_batch: List[Dict[str, Any]] = []
+    for item in tasks:
+      tid, _, gcs_path, _ = item
+      hit = existing_objects.get(gcs_path)
+      if hit is not None:
+        skip_batch.append({
+            "task_id": tid,
+            "status": "skipped",
+            "size_bytes": hit[0],
+            "crc32c_b64": hit[1],
+            "clear_error": True,
+            "clear_local_path": True,
+        })
+        if len(skip_batch) >= 2000:
+          enqueue_db_batch(skip_batch)
+          skip_batch = []
+      else:
+        remaining.append(item)
+
+    if skip_batch:
+      enqueue_db_batch(skip_batch)
+    return remaining
 
   def _finalize_stopped(self, rt: _ActiveJobRuntime) -> None:
     job_id = rt.job_id
@@ -1098,3 +1210,349 @@ class TransferEngine:
         os.remove(path)
       except OSError:
         pass
+
+
+class _SingleProcessStreamingPool:
+  """Persistent single-process download/upload thread pools accepting streamed waves."""
+
+  def __init__(
+      self,
+      *,
+      engine: TransferEngine,
+      rt: _ActiveJobRuntime,
+      job_id: str,
+      bucket: Any,
+      http_session: requests.Session,
+      job_staging_dir: str,
+      dl_workers: int,
+      ul_workers: int,
+      max_retries: int,
+      verify_ssl: bool,
+      enqueue_db: Callable[[Dict[str, Any]], None],
+  ) -> None:
+    self._engine = engine
+    self._rt = rt
+    self._closed = False
+    rt.worker_processes = 1
+
+    self._dl_queue: queue.Queue[Optional[Dict[str, Any]]] = queue.Queue(
+        maxsize=max(dl_workers * 4, 256)
+    )
+    self._upload_queue: queue.Queue[Optional[Dict[str, Any]]] = queue.Queue(
+        maxsize=max(ul_workers * 4, 128)
+    )
+
+    def _enqueue_for_upload(item: Dict[str, Any]) -> None:
+      while not rt.stop_event.is_set():
+        try:
+          self._upload_queue.put(item, timeout=0.5)
+          with rt.lock:
+            rt.staged_files += 1
+          return
+        except queue.Full:
+          continue
+
+    def _upload_worker() -> None:
+      while True:
+        try:
+          task = self._upload_queue.get(timeout=0.5)
+        except queue.Empty:
+          if rt.stop_event.is_set():
+            return
+          continue
+        if task is None:
+          self._upload_queue.task_done()
+          return
+        try:
+          with rt.lock:
+            rt.staged_files = max(0, rt.staged_files - 1)
+            rt.active_uploads += 1
+          engine._upload_verify_and_cleanup(
+              rt, task, bucket, max_retries, enqueue_db
+          )
+        finally:
+          with rt.lock:
+            rt.active_uploads = max(0, rt.active_uploads - 1)
+          self._upload_queue.task_done()
+
+    def _download_worker() -> None:
+      while True:
+        try:
+          task = self._dl_queue.get(timeout=0.5)
+        except queue.Empty:
+          if rt.stop_event.is_set():
+            return
+          continue
+        if task is None:
+          self._dl_queue.task_done()
+          return
+        try:
+          if not rt.stop_event.is_set():
+            with rt.lock:
+              rt.active_downloads += 1
+            try:
+              staged_task = engine._download_task(
+                  rt,
+                  task,
+                  http_session,
+                  job_staging_dir,
+                  max_retries,
+                  verify_ssl,
+                  enqueue_db,
+              )
+              if staged_task is not None and not rt.stop_event.is_set():
+                _enqueue_for_upload(staged_task)
+            finally:
+              with rt.lock:
+                rt.active_downloads = max(0, rt.active_downloads - 1)
+        finally:
+          self._dl_queue.task_done()
+
+    self._upload_threads: List[threading.Thread] = []
+    for i in range(ul_workers):
+      ut = threading.Thread(
+          target=_upload_worker, name=f"gcs-ul-{job_id}-{i}", daemon=True
+      )
+      ut.start()
+      self._upload_threads.append(ut)
+
+    self._dl_threads: List[threading.Thread] = []
+    for i in range(dl_workers):
+      dt = threading.Thread(
+          target=_download_worker, name=f"dl-{job_id}-{i}", daemon=True
+      )
+      dt.start()
+      self._dl_threads.append(dt)
+
+  def submit_tasks(self, tasks: List[Tuple[int, str, str, int]]) -> None:
+    for tid, url, gcs_path, _ in tasks:
+      if self._rt.stop_event.is_set():
+        return
+      item = {"id": tid, "url": url, "gcs_object_path": gcs_path}
+      while not self._rt.stop_event.is_set():
+        try:
+          self._dl_queue.put(item, timeout=0.5)
+          break
+        except queue.Full:
+          continue
+
+  def close(self) -> None:
+    if self._closed:
+      return
+    self._closed = True
+    if self._rt.stop_event.is_set():
+      while True:
+        try:
+          self._dl_queue.get_nowait()
+          self._dl_queue.task_done()
+        except queue.Empty:
+          break
+    for _ in self._dl_threads:
+      while True:
+        try:
+          self._dl_queue.put(None, timeout=0.5)
+          break
+        except queue.Full:
+          if not any(dt.is_alive() for dt in self._dl_threads):
+            break
+    for dt in self._dl_threads:
+      dt.join()
+    for _ in self._upload_threads:
+      while True:
+        try:
+          self._upload_queue.put(None, timeout=0.5)
+          break
+        except queue.Full:
+          if not any(ut.is_alive() for ut in self._upload_threads):
+            break
+    for ut in self._upload_threads:
+      ut.join()
+    with self._rt.lock:
+      self._rt.active_downloads = 0
+      self._rt.active_uploads = 0
+      self._rt.staged_files = 0
+
+
+class _MultiProcessStreamingPool:
+  """Persistent multi-process worker pool fed via bounded batched IPC queues."""
+
+  def __init__(
+      self,
+      *,
+      rt: _ActiveJobRuntime,
+      cpu_monitor: HostCPUMonitor,
+      job_id: str,
+      bucket_name: str,
+      auth_mode: str,
+      job_staging_dir: str,
+      worker_procs: int,
+      dl_workers: int,
+      ul_workers: int,
+      max_retries: int,
+      verify_ssl: bool,
+      ipc_batch_size: int,
+      enqueue_db_batch: Callable[[List[Dict[str, Any]]], None],
+  ) -> None:
+    self._rt = rt
+    self._ipc_batch_size = max(1, ipc_batch_size)
+    self._closed = False
+
+    ctx = multiprocessing.get_context("spawn")
+    self._mp_stop = ctx.Event()
+    self._throttle_val = ctx.Value("d", 0.0)
+    self._mp_task_queue = ctx.Queue(maxsize=max(worker_procs * 16, 64))
+    self._event_q = ctx.Queue(maxsize=4000)
+
+    rt.mp_stop_event = self._mp_stop
+    rt.worker_processes = worker_procs
+    if rt.stop_event.is_set():
+      self._mp_stop.set()
+
+    dl_per_proc = max(1, math.ceil(dl_workers / worker_procs))
+    ul_per_proc = max(1, math.ceil(ul_workers / worker_procs))
+
+    self._procs: List[Any] = []
+    for i in range(worker_procs):
+      p = ctx.Process(
+          target=run_worker_shard,
+          args=(
+              i,
+              job_id,
+              bucket_name,
+              auth_mode,
+              job_staging_dir,
+              self._mp_task_queue,
+              dl_per_proc,
+              ul_per_proc,
+              max_retries,
+              verify_ssl,
+              self._mp_stop,
+              self._throttle_val,
+              self._event_q,
+          ),
+          daemon=True,
+      )
+      p.start()
+      self._procs.append(p)
+
+    def _coord_loop() -> None:
+      per_worker_active: Dict[int, Tuple[int, int, int]] = {}
+      finished_workers = 0
+      expected_workers = len(self._procs)
+      last_cpu_check = time.monotonic()
+
+      try:
+        while finished_workers < expected_workers:
+          if rt.stop_event.is_set() and not self._mp_stop.is_set():
+            self._mp_stop.set()
+
+          now = time.monotonic()
+          if now - last_cpu_check >= 1.0:
+            last_cpu_check = now
+            cpu_pct = cpu_monitor.sample()
+            limit = rt.cpu_limit_pct
+            cur_delay = float(self._throttle_val.value)
+            if limit < 100 and cpu_pct > limit:
+              new_delay = min(0.8, cur_delay + 0.04)
+            elif cpu_pct < max(10, limit - 8):
+              new_delay = max(0.0, cur_delay - 0.04)
+            else:
+              new_delay = cur_delay
+            self._throttle_val.value = new_delay
+            rt.throttle_delay_sec = new_delay
+
+          try:
+            evt = self._event_q.get(timeout=0.2)
+          except queue.Empty:
+            if not any(p.is_alive() for p in self._procs):
+              break
+            continue
+
+          kind = evt[0]
+          if kind == "task_updates_batch":
+            enqueue_db_batch(evt[1])
+          elif kind == "task_update":
+            enqueue_db_batch([evt[1]])
+          elif kind == "stats":
+            _, widx, dl_b, ul_b, a_dl, a_ul, stg = evt
+            if dl_b:
+              rt.dl_meter.add(dl_b)
+            if ul_b:
+              rt.ul_meter.add(ul_b)
+            per_worker_active[widx] = (a_dl, a_ul, stg)
+            with rt.lock:
+              rt.active_downloads = sum(v[0] for v in per_worker_active.values())
+              rt.active_uploads = sum(v[1] for v in per_worker_active.values())
+              rt.staged_files = sum(v[2] for v in per_worker_active.values())
+          elif kind == "worker_done":
+            finished_workers += 1
+          elif kind == "worker_error":
+            logger.error("Worker %s error: %s", evt[1], evt[2])
+            finished_workers += 1
+      finally:
+        while True:
+          try:
+            evt = self._event_q.get_nowait()
+            if evt[0] == "task_updates_batch":
+              enqueue_db_batch(evt[1])
+            elif evt[0] == "task_update":
+              enqueue_db_batch([evt[1]])
+          except queue.Empty:
+            break
+
+    self._coord_thread = threading.Thread(
+        target=_coord_loop, name=f"mp-coord-{job_id}", daemon=True
+    )
+    self._coord_thread.start()
+
+  def submit_tasks(self, tasks: List[Tuple[int, str, str, int]]) -> None:
+    step = self._ipc_batch_size
+    for i in range(0, len(tasks), step):
+      if self._rt.stop_event.is_set():
+        return
+      batch = [(tid, url, gcs_path) for tid, url, gcs_path, _ in tasks[i : i + step]]
+      while not self._rt.stop_event.is_set():
+        try:
+          self._mp_task_queue.put(batch, timeout=0.5)
+          break
+        except queue.Full:
+          if not any(p.is_alive() for p in self._procs):
+            return
+          continue
+
+  def close(self) -> None:
+    if self._closed:
+      return
+    self._closed = True
+    if self._rt.stop_event.is_set():
+      self._mp_stop.set()
+    else:
+      for _ in self._procs:
+        while not self._rt.stop_event.is_set():
+          try:
+            self._mp_task_queue.put(None, timeout=0.5)
+            break
+          except queue.Full:
+            if not any(p.is_alive() for p in self._procs):
+              break
+      if self._rt.stop_event.is_set():
+        self._mp_stop.set()
+
+    self._coord_thread.join()
+    for p in self._procs:
+      p.join(timeout=10)
+      if p.is_alive():
+        p.terminate()
+    try:
+      self._mp_task_queue.close()
+      self._mp_task_queue.cancel_join_thread()
+      self._event_q.close()
+      self._event_q.cancel_join_thread()
+    except Exception:
+      pass
+    self._rt.mp_stop_event = None
+    self._rt.throttle_delay_sec = 0.0
+    with self._rt.lock:
+      self._rt.active_downloads = 0
+      self._rt.active_uploads = 0
+      self._rt.staged_files = 0

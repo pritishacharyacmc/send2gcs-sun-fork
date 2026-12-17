@@ -52,6 +52,10 @@ class StateDB:
       conn.execute("PRAGMA synchronous=NORMAL;")
       conn.execute("PRAGMA busy_timeout=30000;")
       conn.execute("PRAGMA foreign_keys=ON;")
+      conn.execute("PRAGMA cache_size=-65536;")
+      conn.execute("PRAGMA temp_store=MEMORY;")
+      conn.execute("PRAGMA mmap_size=268435456;")
+      conn.execute("PRAGMA wal_autocheckpoint=4000;")
       self._local.conn = conn
     return conn
 
@@ -101,6 +105,12 @@ class StateDB:
             failed_files INTEGER NOT NULL DEFAULT 0,
             bytes_downloaded INTEGER NOT NULL DEFAULT 0,
             bytes_uploaded INTEGER NOT NULL DEFAULT 0,
+            archived_total_files INTEGER NOT NULL DEFAULT 0,
+            archived_downloaded_files INTEGER NOT NULL DEFAULT 0,
+            archived_verified_files INTEGER NOT NULL DEFAULT 0,
+            archived_skipped_files INTEGER NOT NULL DEFAULT 0,
+            archived_bytes_downloaded INTEGER NOT NULL DEFAULT 0,
+            archived_bytes_uploaded INTEGER NOT NULL DEFAULT 0,
             created_at REAL NOT NULL,
             updated_at REAL NOT NULL,
             finished_at REAL,
@@ -118,6 +128,7 @@ class StateDB:
             updated_at REAL NOT NULL
           );
           CREATE INDEX IF NOT EXISTS idx_manifests_job ON manifests(job_id);
+          CREATE INDEX IF NOT EXISTS idx_manifests_job_status ON manifests(job_id, status, id);
 
           CREATE TABLE IF NOT EXISTS tasks (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -183,6 +194,18 @@ class StateDB:
         conn.execute(
             "ALTER TABLE jobs ADD COLUMN cpu_limit_pct INTEGER NOT NULL DEFAULT 85"
         )
+      for col_name in (
+          "archived_total_files",
+          "archived_downloaded_files",
+          "archived_verified_files",
+          "archived_skipped_files",
+          "archived_bytes_downloaded",
+          "archived_bytes_uploaded",
+      ):
+        if col_name not in cols:
+          conn.execute(
+              f"ALTER TABLE jobs ADD COLUMN {col_name} INTEGER NOT NULL DEFAULT 0"
+          )
 
   # ------------------------------------------------------------------
   # Settings
@@ -431,21 +454,27 @@ class StateDB:
         )
 
       if reset_all_tasks:
-        conn.execute(
-            "UPDATE tasks SET status='pending', attempts=0, max_retries=?,"
-            " last_error=NULL, local_path=NULL, updated_at=? WHERE job_id=?",
-            (new_retries, now, job_id),
-        )
         if not job.get("bypass_parsing"):
+          conn.execute("DELETE FROM tasks WHERE job_id=?", (job_id,))
           conn.execute(
-              "UPDATE manifests SET status='pending', error=NULL, updated_at=?"
-              " WHERE job_id=?",
+              "UPDATE manifests SET status='pending', segment_count=0, warnings=NULL,"
+              " error=NULL, updated_at=? WHERE job_id=?",
               (now, job_id),
+          )
+        else:
+          conn.execute(
+              "UPDATE tasks SET status='pending', attempts=0, max_retries=?,"
+              " last_error=NULL, local_path=NULL, updated_at=? WHERE job_id=?",
+              (new_retries, now, job_id),
           )
         conn.execute("DELETE FROM metrics_history WHERE job_id=?", (job_id,))
         conn.execute(
             "UPDATE jobs SET status='pending', finished_at=NULL,"
-            " error_message=NULL, updated_at=? WHERE id=?",
+            " error_message=NULL,"
+            " archived_total_files=0, archived_downloaded_files=0,"
+            " archived_verified_files=0, archived_skipped_files=0,"
+            " archived_bytes_downloaded=0, archived_bytes_uploaded=0,"
+            " updated_at=? WHERE id=?",
             (now, job_id),
         )
       else:
@@ -593,10 +622,28 @@ class StateDB:
     """Recalculate authoritative job counters from manifests & tasks tables.
 
     Performs the aggregate SELECTs outside the write lock (safe in WAL mode)
-    so worker batch commits are not blocked on large jobs.
+    so worker batch commits are not blocked on large jobs. Includes archived
+    counts from previously pruned completed tasks.
     """
     now = time.time()
     conn = self._conn()
+    j_arch = conn.execute(
+        """
+        SELECT
+          archived_total_files, archived_downloaded_files,
+          archived_verified_files, archived_skipped_files,
+          archived_bytes_downloaded, archived_bytes_uploaded
+        FROM jobs WHERE id = ?
+        """,
+        (job_id,),
+    ).fetchone()
+    arch_total = (j_arch["archived_total_files"] or 0) if j_arch else 0
+    arch_dl = (j_arch["archived_downloaded_files"] or 0) if j_arch else 0
+    arch_ver = (j_arch["archived_verified_files"] or 0) if j_arch else 0
+    arch_skip = (j_arch["archived_skipped_files"] or 0) if j_arch else 0
+    arch_bdl = (j_arch["archived_bytes_downloaded"] or 0) if j_arch else 0
+    arch_bul = (j_arch["archived_bytes_uploaded"] or 0) if j_arch else 0
+
     m_row = conn.execute(
         """
         SELECT
@@ -625,13 +672,13 @@ class StateDB:
     total_manifests = m_row["total_manifests"] or 0
     parsed_manifests = m_row["parsed_manifests"] or 0
     failed_manifests = m_row["failed_manifests"] or 0
-    total_files = t_row["total_files"] or 0
-    downloaded_files = t_row["downloaded_files"] or 0
-    verified_files = t_row["verified_files"] or 0
-    skipped_files = t_row["skipped_files"] or 0
+    total_files = (t_row["total_files"] or 0) + arch_total
+    downloaded_files = (t_row["downloaded_files"] or 0) + arch_dl
+    verified_files = (t_row["verified_files"] or 0) + arch_ver
+    skipped_files = (t_row["skipped_files"] or 0) + arch_skip
     failed_files = t_row["failed_files"] or 0
-    bytes_downloaded = t_row["bytes_downloaded"] or 0
-    bytes_uploaded = t_row["bytes_uploaded"] or 0
+    bytes_downloaded = (t_row["bytes_downloaded"] or 0) + arch_bdl
+    bytes_uploaded = (t_row["bytes_uploaded"] or 0) + arch_bul
 
     with self.transaction() as wconn:
       wconn.execute(
@@ -663,12 +710,161 @@ class StateDB:
       return dict(row) if row else {}
 
   def batch_update_tasks(self, updates: List[Dict[str, Any]]) -> None:
-    """Commit many task status updates in a single SQLite transaction."""
+    """Commit many task status updates and incremental job counter deltas in one transaction."""
     if not updates:
       return
     now = time.time()
+    _DL_STATUSES = ("downloaded", "uploading", "verified")
+
     with self.transaction() as conn:
+      # Coalesce multiple updates to the same task_id in chronological order
+      # so disjoint fast-paths (verified_rows / skipped_rows / other_updates)
+      # never apply out of order.
+      merged_by_id: Dict[int, Dict[str, Any]] = {}
       for u in updates:
+        tid = int(u["task_id"])
+        prev_u = merged_by_id.get(tid)
+        if prev_u is None:
+          merged_by_id[tid] = dict(u)
+        else:
+          prev_u.update(u)
+          if u.get("clear_local_path"):
+            prev_u.pop("local_path", None)
+          elif u.get("local_path") is not None:
+            prev_u.pop("clear_local_path", None)
+          if u.get("clear_error"):
+            prev_u.pop("last_error", None)
+          elif u.get("last_error") is not None:
+            prev_u.pop("clear_error", None)
+
+      coalesced = list(merged_by_id.values())
+
+      # Fetch current state for all referenced task_ids in chunks of 900
+      unique_ids = list(merged_by_id.keys())
+      prev_state: Dict[int, Tuple[str, str, int]] = {}
+      for i in range(0, len(unique_ids), 900):
+        chunk = unique_ids[i : i + 900]
+        ph = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"SELECT id, job_id, status, size_bytes FROM tasks WHERE id IN ({ph})",
+            chunk,
+        ).fetchall()
+        for r in rows:
+          prev_state[int(r["id"])] = (
+              r["job_id"],
+              r["status"],
+              int(r["size_bytes"] or 0),
+          )
+
+      # Accumulate per-job deltas and split updates into executemany fast-paths
+      job_deltas: Dict[str, List[int]] = {}
+      verified_rows: List[Tuple[Any, ...]] = []
+      skipped_rows: List[Tuple[Any, ...]] = []
+      other_updates: List[Dict[str, Any]] = []
+
+      for u in coalesced:
+        tid = int(u["task_id"])
+        st_info = prev_state.get(tid)
+        if st_info is not None:
+          jid, old_status, old_size = st_info
+          new_status = u.get("status") if u.get("status") is not None else old_status
+          new_size = (
+              int(u["size_bytes"])
+              if u.get("size_bytes") is not None
+              else old_size
+          )
+          if new_status != old_status or new_size != old_size:
+            d = job_deltas.get(jid)
+            if d is None:
+              # [dl_cnt, ver_cnt, skip_cnt, fail_cnt, b_dl, b_ul]
+              d = [0, 0, 0, 0, 0, 0]
+              job_deltas[jid] = d
+            old_is_dl = old_status in _DL_STATUSES
+            new_is_dl = new_status in _DL_STATUSES
+            old_is_ver = old_status == "verified"
+            new_is_ver = new_status == "verified"
+            old_is_skip = old_status == "skipped"
+            new_is_skip = new_status == "skipped"
+            old_is_fail = old_status == "failed"
+            new_is_fail = new_status == "failed"
+
+            d[0] += (1 if new_is_dl else 0) - (1 if old_is_dl else 0)
+            d[1] += (1 if new_is_ver else 0) - (1 if old_is_ver else 0)
+            d[2] += (1 if new_is_skip else 0) - (1 if old_is_skip else 0)
+            d[3] += (1 if new_is_fail else 0) - (1 if old_is_fail else 0)
+            d[4] += (new_size if new_is_dl else 0) - (old_size if old_is_dl else 0)
+            d[5] += (new_size if new_is_ver else 0) - (old_size if old_is_ver else 0)
+
+        status_val = u.get("status")
+        if (
+            status_val == "verified"
+            and u.get("clear_local_path")
+            and u.get("clear_error")
+            and u.get("attempts") is not None
+            and u.get("size_bytes") is not None
+            and u.get("local_path") is None
+            and u.get("last_error") is None
+        ):
+          verified_rows.append((
+              int(u["attempts"]),
+              int(u["size_bytes"]),
+              u.get("crc32c_b64"),
+              u.get("md5_b64"),
+              now,
+              tid,
+          ))
+        elif (
+            status_val == "skipped"
+            and u.get("clear_local_path")
+            and u.get("clear_error")
+            and u.get("size_bytes") is not None
+            and u.get("attempts") is None
+            and u.get("md5_b64") is None
+            and u.get("local_path") is None
+            and u.get("last_error") is None
+        ):
+          skipped_rows.append((
+              int(u["size_bytes"]),
+              u.get("crc32c_b64"),
+              now,
+              tid,
+          ))
+        else:
+          other_updates.append(u)
+
+      if verified_rows:
+        conn.executemany(
+            """
+            UPDATE tasks SET
+              status='verified',
+              attempts=?,
+              size_bytes=?,
+              crc32c_b64=COALESCE(?, crc32c_b64),
+              md5_b64=COALESCE(?, md5_b64),
+              local_path=NULL,
+              last_error=NULL,
+              updated_at=?
+            WHERE id=?
+            """,
+            verified_rows,
+        )
+
+      if skipped_rows:
+        conn.executemany(
+            """
+            UPDATE tasks SET
+              status='skipped',
+              size_bytes=?,
+              crc32c_b64=COALESCE(?, crc32c_b64),
+              local_path=NULL,
+              last_error=NULL,
+              updated_at=?
+            WHERE id=?
+            """,
+            skipped_rows,
+        )
+
+      for u in other_updates:
         sets = ["updated_at = ?"]
         params: List[Any] = [now]
         if u.get("status") is not None:
@@ -699,6 +895,82 @@ class StateDB:
         params.append(u["task_id"])
         conn.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE id = ?", params)
 
+      for jid, d in job_deltas.items():
+        if any(d):
+          conn.execute(
+              """
+              UPDATE jobs SET
+                downloaded_files = MAX(0, downloaded_files + ?),
+                uploaded_files = MAX(0, uploaded_files + ?),
+                verified_files = MAX(0, verified_files + ?),
+                skipped_files = MAX(0, skipped_files + ?),
+                failed_files = MAX(0, failed_files + ?),
+                bytes_downloaded = MAX(0, bytes_downloaded + ?),
+                bytes_uploaded = MAX(0, bytes_uploaded + ?),
+                updated_at = ?
+              WHERE id = ?
+              """,
+              (d[0], d[1], d[1], d[2], d[3], d[4], d[5], now, jid),
+          )
+
+  def prune_completed_tasks(self, job_id: str, max_rows: int = 100000) -> int:
+    """Archive completed task counts onto jobs and delete pruned rows from tasks."""
+    now = time.time()
+    with self.transaction() as conn:
+      row = conn.execute(
+          """
+          SELECT MAX(id) AS cutoff_id FROM (
+            SELECT id FROM tasks
+            WHERE job_id = ? AND status IN ('verified', 'skipped')
+            ORDER BY id LIMIT ?
+          )
+          """,
+          (job_id, max_rows),
+      ).fetchone()
+      cutoff_id = row["cutoff_id"] if row else None
+      if cutoff_id is None:
+        return 0
+
+      agg = conn.execute(
+          """
+          SELECT
+            COUNT(*) AS cnt,
+            SUM(CASE WHEN status = 'verified' THEN 1 ELSE 0 END) AS ver_cnt,
+            SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END) AS skip_cnt,
+            COALESCE(SUM(CASE WHEN status = 'verified' THEN size_bytes ELSE 0 END), 0) AS ver_bytes
+          FROM tasks
+          WHERE job_id = ? AND status IN ('verified', 'skipped') AND id <= ?
+          """,
+          (job_id, cutoff_id),
+      ).fetchone()
+      cnt = int((agg["cnt"] or 0) if agg else 0)
+      if cnt == 0:
+        return 0
+
+      ver_cnt = int((agg["ver_cnt"] or 0) if agg else 0)
+      skip_cnt = int((agg["skip_cnt"] or 0) if agg else 0)
+      ver_bytes = int((agg["ver_bytes"] or 0) if agg else 0)
+
+      conn.execute(
+          """
+          UPDATE jobs SET
+            archived_total_files = archived_total_files + ?,
+            archived_downloaded_files = archived_downloaded_files + ?,
+            archived_verified_files = archived_verified_files + ?,
+            archived_skipped_files = archived_skipped_files + ?,
+            archived_bytes_downloaded = archived_bytes_downloaded + ?,
+            archived_bytes_uploaded = archived_bytes_uploaded + ?,
+            updated_at = ?
+          WHERE id = ?
+          """,
+          (cnt, ver_cnt, ver_cnt, skip_cnt, ver_bytes, ver_bytes, now, job_id),
+      )
+      conn.execute(
+          "DELETE FROM tasks WHERE job_id = ? AND status IN ('verified', 'skipped') AND id <= ?",
+          (job_id, cutoff_id),
+      )
+      return cnt
+
   # ------------------------------------------------------------------
   # Manifests & Tasks
   # ------------------------------------------------------------------
@@ -709,11 +981,129 @@ class StateDB:
     ).fetchall()
     return [dict(r) for r in rows]
 
-  def list_manifests(self, job_id: str) -> List[Dict[str, Any]]:
+  def get_pending_manifests_batch(
+      self, job_id: str, limit: int = 128, after_id: int = 0
+  ) -> List[Dict[str, Any]]:
     rows = self._conn().execute(
-        "SELECT * FROM manifests WHERE job_id=? ORDER BY id", (job_id,)
+        "SELECT * FROM manifests WHERE job_id=? AND status='pending' AND id > ? ORDER BY id LIMIT ?",
+        (job_id, after_id, limit),
     ).fetchall()
     return [dict(r) for r in rows]
+
+  def count_pending_manifests(self, job_id: str) -> int:
+    row = self._conn().execute(
+        "SELECT COUNT(*) FROM manifests WHERE job_id=? AND status='pending'",
+        (job_id,),
+    ).fetchone()
+    return int(row[0] or 0) if row else 0
+
+  def list_manifests(
+      self, job_id: str, limit: Optional[int] = None, offset: int = 0
+  ) -> List[Dict[str, Any]]:
+    if limit is None:
+      rows = self._conn().execute(
+          "SELECT * FROM manifests WHERE job_id=? ORDER BY id", (job_id,)
+      ).fetchall()
+    else:
+      rows = self._conn().execute(
+          """
+          SELECT * FROM manifests WHERE job_id=?
+          ORDER BY CASE WHEN status='failed' THEN 0 ELSE 1 END, id
+          LIMIT ? OFFSET ?
+          """,
+          (job_id, limit, offset),
+      ).fetchall()
+    return [dict(r) for r in rows]
+
+  def mark_manifests_parsed_batch(
+      self,
+      job_id: str,
+      results: List[Tuple[int, List[Tuple[str, str]], Optional[List[str]]]],
+      max_retries: int,
+  ) -> List[Tuple[int, str, str, int]]:
+    """Persist a wave of parsed manifests and return newly queued (id, url, gcs_object_path, manifest_id)."""
+    if not results:
+      return []
+    now = time.time()
+    all_task_rows: List[Tuple[Any, ...]] = []
+    manifest_updates: List[Tuple[Any, ...]] = []
+    manifest_ids: List[int] = []
+
+    for manifest_id, task_pairs, warnings in results:
+      manifest_ids.append(manifest_id)
+      for url, gcs_path in task_pairs:
+        all_task_rows.append(
+            (job_id, manifest_id, url, gcs_path, max_retries, now)
+        )
+      manifest_updates.append((
+          len(task_pairs),
+          "\n".join(warnings) if warnings else None,
+          now,
+          manifest_id,
+      ))
+
+    with self.transaction() as conn:
+      before_changes = conn.total_changes
+      if all_task_rows:
+        conn.executemany(
+            """
+            INSERT OR IGNORE INTO tasks (
+              job_id, manifest_id, url, gcs_object_path,
+              status, attempts, max_retries, updated_at
+            ) VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)
+            """,
+            all_task_rows,
+        )
+      inserted_files = conn.total_changes - before_changes
+
+      conn.executemany(
+          "UPDATE manifests SET status='parsed', segment_count=?, warnings=?,"
+          " error=NULL, updated_at=? WHERE id=?",
+          manifest_updates,
+      )
+      conn.execute(
+          "UPDATE jobs SET parsed_manifests = parsed_manifests + ?,"
+          " total_files = total_files + ?, updated_at = ? WHERE id = ?",
+          (len(results), inserted_files, now, job_id),
+      )
+
+      queued: List[Tuple[int, str, str, int]] = []
+      for i in range(0, len(manifest_ids), 900):
+        chunk = manifest_ids[i : i + 900]
+        ph = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"""
+            SELECT id, url, gcs_object_path, manifest_id
+            FROM tasks
+            WHERE job_id=? AND manifest_id IN ({ph}) AND status='pending'
+            ORDER BY id
+            """,
+            [job_id, *chunk],
+        ).fetchall()
+        for r in rows:
+          queued.append((
+              int(r["id"]),
+              r["url"],
+              r["gcs_object_path"],
+              int(r["manifest_id"]),
+          ))
+      return queued
+
+  def mark_manifests_failed_batch(
+      self, job_id: str, failures: List[Tuple[int, str]]
+  ) -> None:
+    if not failures:
+      return
+    now = time.time()
+    with self.transaction() as conn:
+      conn.executemany(
+          "UPDATE manifests SET status='failed', error=?, updated_at=? WHERE id=?",
+          [(err[:2000], now, mid) for mid, err in failures],
+      )
+      conn.execute(
+          "UPDATE jobs SET failed_manifests = failed_manifests + ?, updated_at = ? WHERE id = ?",
+          (len(failures), now, job_id),
+      )
 
   def mark_manifest_parsed(
       self,
@@ -726,18 +1116,25 @@ class StateDB:
     now = time.time()
     task_list = list(tasks)
     with self.transaction() as conn:
-      conn.executemany(
-          """
-          INSERT OR IGNORE INTO tasks (
-            job_id, manifest_id, url, gcs_object_path,
-            status, attempts, max_retries, updated_at
-          ) VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)
-          """,
-          [
-              (job_id, manifest_id, url, gcs_path, max_retries, now)
-              for url, gcs_path in task_list
-          ],
-      )
+      before_changes = conn.total_changes
+      if task_list:
+        conn.executemany(
+            """
+            INSERT OR IGNORE INTO tasks (
+              job_id, manifest_id, url, gcs_object_path,
+              status, attempts, max_retries, updated_at
+            ) VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)
+            """,
+            [
+                (job_id, manifest_id, url, gcs_path, max_retries, now)
+                for url, gcs_path in task_list
+            ],
+        )
+      inserted_files = conn.total_changes - before_changes
+      m_row = conn.execute(
+          "SELECT status FROM manifests WHERE id=?", (manifest_id,)
+      ).fetchone()
+      was_parsed = bool(m_row and m_row["status"] == "parsed")
       conn.execute(
           "UPDATE manifests SET status='parsed', segment_count=?, warnings=?,"
           " error=NULL, updated_at=? WHERE id=?",
@@ -748,15 +1145,32 @@ class StateDB:
               manifest_id,
           ),
       )
+      conn.execute(
+          "UPDATE jobs SET parsed_manifests = parsed_manifests + ?,"
+          " total_files = total_files + ?, updated_at = ? WHERE id = ?",
+          (0 if was_parsed else 1, inserted_files, now, job_id),
+      )
     return len(task_list)
 
-  def mark_manifest_failed(self, manifest_id: int, error: str) -> None:
+  def mark_manifest_failed(
+      self, manifest_id: int, error: str, job_id: Optional[str] = None
+  ) -> None:
     now = time.time()
     with self.transaction() as conn:
+      m_row = conn.execute(
+          "SELECT job_id, status FROM manifests WHERE id=?", (manifest_id,)
+      ).fetchone()
+      eff_job_id = job_id or (m_row["job_id"] if m_row else None)
+      was_failed = bool(m_row and m_row["status"] == "failed")
       conn.execute(
           "UPDATE manifests SET status='failed', error=?, updated_at=? WHERE id=?",
           (error[:2000], now, manifest_id),
       )
+      if eff_job_id and not was_failed:
+        conn.execute(
+            "UPDATE jobs SET failed_manifests = failed_manifests + 1, updated_at = ? WHERE id = ?",
+            (now, eff_job_id),
+        )
 
   def get_tasks_by_status(
       self, job_id: str, statuses: List[str]
@@ -767,6 +1181,35 @@ class StateDB:
         [job_id, *statuses],
     ).fetchall()
     return [dict(r) for r in rows]
+
+  def get_tasks_page_after_id(
+      self,
+      job_id: str,
+      statuses: List[str],
+      after_id: int = 0,
+      limit: int = 20000,
+  ) -> List[Dict[str, Any]]:
+    placeholders = ",".join("?" for _ in statuses)
+    rows = self._conn().execute(
+        f"""
+        SELECT id, manifest_id, url, gcs_object_path, status, attempts, max_retries,
+               size_bytes, crc32c_b64, md5_b64, local_path
+        FROM tasks
+        WHERE job_id=? AND status IN ({placeholders}) AND id > ?
+        ORDER BY id
+        LIMIT ?
+        """,
+        [job_id, *statuses, after_id, limit],
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+  def count_active_tasks(self, job_id: str, statuses: List[str]) -> int:
+    placeholders = ",".join("?" for _ in statuses)
+    row = self._conn().execute(
+        f"SELECT COUNT(*) FROM tasks WHERE job_id=? AND status IN ({placeholders})",
+        [job_id, *statuses],
+    ).fetchone()
+    return int(row[0] or 0) if row else 0
 
   def list_tasks(
       self,

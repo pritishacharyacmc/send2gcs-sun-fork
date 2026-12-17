@@ -7,11 +7,12 @@ segments, and GCS object path mirroring.
 
 from __future__ import annotations
 
+import csv
 import math
 import posixpath
 import re
 from dataclasses import dataclass, field
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 from urllib.parse import unquote, urljoin, urlparse
 from xml.etree import ElementTree as ET
 
@@ -21,6 +22,31 @@ import urllib3
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 NS = "urn:mpeg:dash:schema:mpd:2011"
+
+_RE_ISO_DUR = re.compile(
+    r"P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)D)?"
+    r"(?:T(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?)?"
+)
+_RE_NUM_PAD = re.compile(r"\$Number%0(\d+)d\$")
+_RE_TIME_PAD = re.compile(r"\$Time%0(\d+)d\$")
+_RE_TEMPLATE_TOKEN = re.compile(
+    r"\$(Number(?:%0(\d+)d)?|Time(?:%0(\d+)d)?)\$"
+)
+_MEDIA_EXTS = (
+    ".mpd",
+    ".m4s",
+    ".mp4",
+    ".m4a",
+    ".m4v",
+    ".cmfv",
+    ".cmfa",
+    ".cmft",
+    ".vtt",
+    ".ttml",
+    ".xml",
+    ".ts",
+    ".m3u8",
+)
 
 
 @dataclass
@@ -72,6 +98,123 @@ def resolve(base: str, path: Optional[str]) -> str:
   return urljoin(base, path)
 
 
+def _compile_media_template(
+    template: str,
+    rep_id: str,
+    bandwidth: str,
+) -> Callable[[int, Optional[int]], str]:
+  """Pre-compile a DASH SegmentTemplate pattern for fast per-segment expansion."""
+  s = template.replace("$$", "\x00DOLLAR\x00")
+  s = s.replace("$RepresentationID$", str(rep_id))
+  s = s.replace("$Bandwidth$", str(bandwidth))
+
+  matches = list(_RE_TEMPLATE_TOKEN.finditer(s))
+  if not matches:
+    static_val = s.replace("\x00DOLLAR\x00", "$")
+    return lambda _number, _time=None: static_val
+
+  # Fast path for the most common single-token templates (zero regex in loop)
+  if len(matches) == 1:
+    m = matches[0]
+    prefix = s[: m.start()].replace("\x00DOLLAR\x00", "$")
+    suffix = s[m.end() :].replace("\x00DOLLAR\x00", "$")
+    tok = m.group(1)
+    if tok.startswith("Number"):
+      w_str = m.group(2)
+      if w_str is not None:
+        w = int(w_str)
+        return lambda number, _time=None: f"{prefix}{str(number).zfill(w)}{suffix}"
+      return lambda number, _time=None: f"{prefix}{number}{suffix}"
+    else:
+      w_str = m.group(3)
+      if w_str is not None:
+        w = int(w_str)
+        return (
+            lambda _number, time=None: (
+                f"{prefix}{str(time).zfill(w)}{suffix}"
+                if time is not None
+                else f"{prefix}$Time%0{w_str}d${suffix}"
+            )
+        )
+      return (
+          lambda _number, time=None: (
+              f"{prefix}{time}{suffix}"
+              if time is not None
+              else f"{prefix}$Time${suffix}"
+          )
+      )
+
+  # General multi-token compiled expander
+  parts: List[Tuple[str, Optional[int], str]] = []
+  pos = 0
+  for m in matches:
+    if m.start() > pos:
+      parts.append(("lit", None, s[pos : m.start()].replace("\x00DOLLAR\x00", "$")))
+    tok = m.group(1)
+    if tok.startswith("Number"):
+      w_str = m.group(2)
+      parts.append(("num", int(w_str) if w_str is not None else None, ""))
+    else:
+      w_str = m.group(3)
+      parts.append(("time", int(w_str) if w_str is not None else None, m.group(0)))
+    pos = m.end()
+  if pos < len(s):
+    parts.append(("lit", None, s[pos:].replace("\x00DOLLAR\x00", "$")))
+
+  def _render(number: int, time: Optional[int] = None) -> str:
+    out_chunks: List[str] = []
+    for kind, width, raw in parts:
+      if kind == "lit":
+        out_chunks.append(raw)
+      elif kind == "num":
+        out_chunks.append(str(number).zfill(width) if width is not None else str(number))
+      else:
+        if time is None:
+          out_chunks.append(raw)
+        elif width is not None:
+          out_chunks.append(str(time).zfill(width))
+        else:
+          out_chunks.append(str(time))
+    return "".join(out_chunks)
+
+  return _render
+
+
+def _make_resolver(base_url: str) -> Callable[[Optional[str]], str]:
+  """Build a fast segment URL resolver anchored at `base_url`."""
+  scheme_end = base_url.find("://")
+  last_slash = base_url.rfind("/")
+  if (
+      scheme_end != -1
+      and last_slash >= scheme_end + 3
+      and "?" not in base_url
+      and "#" not in base_url
+  ):
+    base_dir: Optional[str] = base_url[: last_slash + 1]
+  else:
+    base_dir = None
+
+  def _resolve(path: Optional[str]) -> str:
+    if not path:
+      return base_url
+    if path.startswith("http://") or path.startswith("https://"):
+      return path
+    if (
+        base_dir is not None
+        and not path.startswith(("/", "."))
+        and ".." not in path
+        and "?" not in path
+        and "#" not in path
+        and ":" not in path
+        and "//" not in path
+        and "/./" not in path
+    ):
+      return base_dir + path
+    return urljoin(base_url, path)
+
+  return _resolve
+
+
 def expand(
     template: str,
     rep_id: str,
@@ -85,13 +228,13 @@ def expand(
   s = s.replace("$RepresentationID$", str(rep_id))
   s = s.replace("$Bandwidth$", str(bandwidth))
   # Zero-padded number: $Number%05d$
-  s = re.sub(
-      r"\$Number%0(\d+)d\$", lambda m: str(number).zfill(int(m.group(1))), s
+  s = _RE_NUM_PAD.sub(
+      lambda m: str(number).zfill(int(m.group(1))), s
   )
   s = s.replace("$Number$", str(number))
   if time is not None:
-    s = re.sub(
-        r"\$Time%0(\d+)d\$", lambda m: str(time).zfill(int(m.group(1))), s
+    s = _RE_TIME_PAD.sub(
+        lambda m: str(time).zfill(int(m.group(1))), s
     )
     s = s.replace("$Time$", str(time))
   return s.replace("\x00DOLLAR\x00", "$")
@@ -101,11 +244,7 @@ def parse_iso8601_duration(s: Optional[str]) -> Optional[float]:
   """Convert ISO 8601 duration (PT0H9M54.00S, PT3600S, etc.) to seconds."""
   if not s:
     return None
-  m = re.match(
-      r"P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)D)?"
-      r"(?:T(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?)?",
-      s.strip(),
-  )
+  m = _RE_ISO_DUR.match(s.strip())
   if not m:
     return None
   y, mo, d, h, mi, sec = (float(v or 0) for v in m.groups())
@@ -127,14 +266,16 @@ def process_segment_template(
   media = st.get("media")
   start = int(st.get("startNumber") or 1)
   dur_ticks = st.get("duration")
+  resolve_fast = _make_resolver(base_url)
 
   # Initialization segment
   if init is not None:
-    out.append(resolve(base_url, expand(init, rep_id, bw, 0)))
+    out.append(resolve_fast(expand(init, rep_id, bw, 0)))
 
   # SegmentTimeline — explicit segment list with timing
   tl = find(st, "SegmentTimeline")
   if tl is not None and media is not None:
+    render_media = _compile_media_template(media, rep_id, bw)
     t, number = 0, start
     s_elements = findall(tl, "S")
     for idx, s_el in enumerate(s_elements):
@@ -160,7 +301,7 @@ def process_segment_template(
           )
           repeat = 0
       for _ in range(repeat + 1):
-        out.append(resolve(base_url, expand(media, rep_id, bw, number, t)))
+        out.append(resolve_fast(render_media(number, t)))
         t += d
         number += 1
     return
@@ -170,10 +311,11 @@ def process_segment_template(
     if period_dur_sec is not None:
       seg_dur_sec = float(dur_ticks) / timescale
       if seg_dur_sec > 0:
+        render_media = _compile_media_template(media, rep_id, bw)
         # Use ceil so a trailing partial segment is not dropped
         n_segs = max(1, math.ceil(period_dur_sec / seg_dur_sec))
         for i in range(n_segs):
-          out.append(resolve(base_url, expand(media, rep_id, bw, start + i)))
+          out.append(resolve_fast(render_media(start + i, None)))
     else:
       warnings.append(
           f"rep {rep_id}: fixed-duration SegmentTemplate but no period"
@@ -298,11 +440,38 @@ def url_to_gcs_object_path(url: str, gcs_prefix: str = "") -> str:
   return clean_rel
 
 
+def urls_to_gcs_object_paths(
+    urls: List[str], gcs_prefix: str = ""
+) -> List[Tuple[str, str]]:
+  """Fast batch conversion from URLs to (url, gcs_object_path) pairs."""
+  clean_prefix = (gcs_prefix or "").strip().strip("/")
+  prefix_slash = f"{clean_prefix}/" if clean_prefix else ""
+  out: List[Tuple[str, str]] = []
+  for u in urls:
+    if "%" not in u and "?" not in u and "#" not in u and ".." not in u:
+      scheme_idx = u.find("://")
+      if scheme_idx != -1:
+        path_start = u.find("/", scheme_idx + 3)
+        if path_start != -1:
+          raw_rel = u[path_start + 1 :]
+          if (
+              raw_rel
+              and raw_rel != "."
+              and "//" not in raw_rel
+              and "/./" not in raw_rel
+              and not raw_rel.endswith(("/", "/."))
+          ):
+            out.append((u, f"{prefix_slash}{raw_rel}" if prefix_slash else raw_rel))
+            continue
+    out.append((u, url_to_gcs_object_path(u, clean_prefix)))
+  return out
+
+
 def parse_input_url_list(text: str) -> List[str]:
   """Parse pasted or uploaded text into a deduplicated list of URLs.
 
   Skips blank lines, comments (#), and bulk-transfer header lines such as
-  'TsvHttpData-1.0'.
+  'TsvHttpData-1.0'. Supports TSV, whitespace-delimited, and CSV rows.
   """
   urls: List[str] = []
   seen = set()
@@ -313,9 +482,27 @@ def parse_input_url_list(text: str) -> List[str]:
     if "tsvhttpdata-1.0" in line.lower():
       continue
     # Support CSV/TSV lines where URL might be first column
-    if "," in line and not line.startswith("http"):
+    if "," in line and not line.startswith(("http://", "https://", '"http', "'http")):
       continue
-    token = line.split()[0].strip().strip('"').strip("'")
+    if line.startswith(('"http://', '"https://', "'http://", "'https://")) and "," in line:
+      try:
+        row = next(csv.reader([line]))
+        token = row[0].strip().strip('"').strip("'") if row else ""
+      except Exception:
+        token = line.split()[0].strip().strip('"').strip("'")
+    else:
+      token = line.split()[0].strip().strip('"').strip("'")
+      if "," in token and token.startswith(("http://", "https://")):
+        parts = token.split(",")
+        first = parts[0]
+        if first.startswith(("http://", "https://")) and (
+            first.lower().endswith(_MEDIA_EXTS)
+            or (
+                len(parts) >= 2
+                and (parts[1].isdigit() or parts[1] == "" or parts[1].endswith("=="))
+            )
+        ):
+          token = first
     if token.startswith("http://") or token.startswith("https://"):
       if token not in seen:
         seen.add(token)

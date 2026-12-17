@@ -408,11 +408,12 @@
     $("detailProgressText").textContent = `${verified.toLocaleString()} / ${total.toLocaleString()} files verified (${pct}%)`;
     $("detailSpeedText").textContent = `DL ${fmtSpeed(live.download_bps)} • UL ${fmtSpeed(live.upload_bps)} • ${live.active_downloads} DL / ${live.active_uploads} UL active`;
 
-    $("tabManifestCount").textContent = manifests.length;
+    const manifestsTotal = Number(data.manifests_total ?? job.total_manifests ?? manifests.length);
+    $("tabManifestCount").textContent = manifestsTotal.toLocaleString();
     $("tabTaskCount").textContent = total;
 
     // Manifests table
-    $("manifestsTbody").innerHTML = manifests
+    let mRowsHtml = manifests
       .map(
         (m) => `
       <tr>
@@ -424,6 +425,14 @@
     `
       )
       .join("");
+    if (manifestsTotal > manifests.length) {
+      mRowsHtml += `
+      <tr>
+        <td colspan="4" class="empty-state">Showing ${manifests.length.toLocaleString()} of ${manifestsTotal.toLocaleString()} manifests (failed manifests shown first)</td>
+      </tr>
+    `;
+    }
+    $("manifestsTbody").innerHTML = mRowsHtml;
 
     drawSpeedChart(metrics);
   }

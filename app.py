@@ -449,14 +449,21 @@ def create_app(
     return {"jobs": jobs, "total": len(jobs)}
 
   @app.get("/api/jobs/{job_id}")
-  def get_job(job_id: str) -> Dict[str, Any]:
+  def get_job(
+      job_id: str,
+      manifest_limit: int = Query(200, ge=1, le=2000),
+      manifest_offset: int = Query(0, ge=0),
+  ) -> Dict[str, Any]:
     job = db.get_job(job_id)
     if not job:
       raise HTTPException(status_code=404, detail="Job not found")
     return {
         "job": job,
         "live": engine.get_live_stats(job_id),
-        "manifests": db.list_manifests(job_id),
+        "manifests": db.list_manifests(
+            job_id, limit=manifest_limit, offset=manifest_offset
+        ),
+        "manifests_total": int(job.get("total_manifests", 0)),
         "metrics": db.get_metrics_history(job_id, limit=240),
     }
 

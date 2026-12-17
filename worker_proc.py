@@ -8,14 +8,13 @@ respecting the coordinator's live CPU-guard throttle value.
 from __future__ import annotations
 
 import base64
-import concurrent.futures
 import logging
 import os
 import queue
 import random
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import google_crc32c
 import requests
@@ -62,7 +61,7 @@ def run_worker_shard(
     bucket_name: str,
     auth_mode: str,
     job_staging_dir: str,
-    tasks: List[Dict[str, Any]],
+    task_queue: Any,
     dl_threads: int,
     ul_threads: int,
     max_retries: int,
@@ -96,7 +95,7 @@ def run_worker_shard(
       "Accept-Encoding": "identity",
   })
 
-  # Per-process byte & active counters flushed to coordinator every 200ms
+  # Per-process byte & active counters + batched task updates flushed every 250ms
   counter_lock = threading.Lock()
   counters = {
       "dl_bytes": 0,
@@ -105,10 +104,31 @@ def run_worker_shard(
       "active_ul": 0,
       "staged": 0,
   }
+  updates_lock = threading.Lock()
+  pending_updates: List[Dict[str, Any]] = []
   stats_stop = threading.Event()
+
+  def _flush_pending_updates() -> None:
+    with updates_lock:
+      if not pending_updates:
+        return
+      batch = list(pending_updates)
+      pending_updates.clear()
+    event_queue.put(("task_updates_batch", batch))
+
+  def _emit_task_update(update: Dict[str, Any]) -> None:
+    batch_to_send: Optional[List[Dict[str, Any]]] = None
+    with updates_lock:
+      pending_updates.append(update)
+      if len(pending_updates) >= 50:
+        batch_to_send = list(pending_updates)
+        pending_updates.clear()
+    if batch_to_send is not None:
+      event_queue.put(("task_updates_batch", batch_to_send))
 
   def _stats_flusher() -> None:
     while not stats_stop.wait(0.25):
+      _flush_pending_updates()
       with counter_lock:
         dl_b = counters["dl_bytes"]
         ul_b = counters["ul_bytes"]
@@ -124,6 +144,9 @@ def run_worker_shard(
 
   upload_queue: queue.Queue[Optional[Dict[str, Any]]] = queue.Queue(
       maxsize=max(ul_threads * 4, 64)
+  )
+  download_queue: queue.Queue[Optional[Tuple[int, str, str]]] = queue.Queue(
+      maxsize=max(dl_threads * 4, 128)
   )
 
   def _maybe_throttle() -> None:
@@ -142,15 +165,12 @@ def run_worker_shard(
     expected_crc = task.get("crc32c_b64")
 
     if not local_path or not os.path.isfile(local_path):
-      event_queue.put((
-          "task_update",
-          {
-              "task_id": task_id,
-              "status": "failed",
-              "last_error": "Staged local file missing before upload",
-              "clear_local_path": True,
-          },
-      ))
+      _emit_task_update({
+          "task_id": task_id,
+          "status": "failed",
+          "last_error": "Staged local file missing before upload",
+          "clear_local_path": True,
+      })
       return
 
     content_type = _guess_content_type(task["url"])
@@ -158,16 +178,13 @@ def run_worker_shard(
 
     for attempt in range(1, max_retries + 1):
       if stop_event.is_set():
-        event_queue.put((
-            "task_update",
-            {
-                "task_id": task_id,
-                "status": "downloaded",
-                "size_bytes": expected_size,
-                "crc32c_b64": expected_crc,
-                "local_path": local_path,
-            },
-        ))
+        _emit_task_update({
+            "task_id": task_id,
+            "status": "downloaded",
+            "size_bytes": expected_size,
+            "crc32c_b64": expected_crc,
+            "local_path": local_path,
+        })
         return
       _maybe_throttle()
       try:
@@ -194,47 +211,38 @@ def run_worker_shard(
         with counter_lock:
           counters["ul_bytes"] += expected_size
         _safe_remove(local_path)
-        event_queue.put((
-            "task_update",
-            {
-                "task_id": task_id,
-                "status": "verified",
-                "attempts": attempt,
-                "size_bytes": expected_size,
-                "crc32c_b64": expected_crc,
-                "clear_local_path": True,
-                "clear_error": True,
-            },
-        ))
+        _emit_task_update({
+            "task_id": task_id,
+            "status": "verified",
+            "attempts": attempt,
+            "size_bytes": expected_size,
+            "crc32c_b64": expected_crc,
+            "clear_local_path": True,
+            "clear_error": True,
+        })
         return
       except Exception as exc:
         last_err = f"Upload attempt {attempt}/{max_retries} failed: {exc}"
         if attempt < max_retries:
           backoff = min(20.0, (2 ** (attempt - 1)) * 0.5 + random.uniform(0, 0.4))
           if stop_event.wait(backoff):
-            event_queue.put((
-                "task_update",
-                {
-                    "task_id": task_id,
-                    "status": "downloaded",
-                    "size_bytes": expected_size,
-                    "crc32c_b64": expected_crc,
-                    "local_path": local_path,
-                },
-            ))
+            _emit_task_update({
+                "task_id": task_id,
+                "status": "downloaded",
+                "size_bytes": expected_size,
+                "crc32c_b64": expected_crc,
+                "local_path": local_path,
+            })
             return
 
     _safe_remove(local_path)
-    event_queue.put((
-        "task_update",
-        {
-            "task_id": task_id,
-            "status": "failed",
-            "attempts": max_retries,
-            "last_error": last_err,
-            "clear_local_path": True,
-        },
-    ))
+    _emit_task_update({
+        "task_id": task_id,
+        "status": "failed",
+        "attempts": max_retries,
+        "last_error": last_err,
+        "clear_local_path": True,
+    })
 
   def _upload_worker_loop() -> None:
     while True:
@@ -336,37 +344,89 @@ def run_worker_shard(
             if stop_event.wait(backoff):
               return
 
-      event_queue.put((
-          "task_update",
-          {
-              "task_id": task_id,
-              "status": "failed",
-              "attempts": max_retries,
-              "last_error": last_err,
-              "clear_local_path": True,
-          },
-      ))
+      _emit_task_update({
+          "task_id": task_id,
+          "status": "failed",
+          "attempts": max_retries,
+          "last_error": last_err,
+          "clear_local_path": True,
+      })
     finally:
       with counter_lock:
         counters["active_dl"] = max(0, counters["active_dl"] - 1)
 
+  def _download_worker_loop() -> None:
+    while True:
+      try:
+        item = download_queue.get(timeout=0.5)
+      except queue.Empty:
+        if stop_event.is_set():
+          return
+        continue
+      if item is None:
+        download_queue.task_done()
+        return
+      try:
+        if not stop_event.is_set():
+          task_id, url, gcs_path = item
+          _download_one({
+              "id": task_id,
+              "url": url,
+              "gcs_object_path": gcs_path,
+          })
+      finally:
+        download_queue.task_done()
+
+  dl_pool_threads: List[threading.Thread] = []
+  for i in range(max(1, dl_threads)):
+    dt = threading.Thread(
+        target=_download_worker_loop, name=f"p{worker_idx}-dl-{i}", daemon=True
+    )
+    dt.start()
+    dl_pool_threads.append(dt)
+
   try:
-    with concurrent.futures.ThreadPoolExecutor(
-        max_workers=max(1, dl_threads), thread_name_prefix=f"p{worker_idx}-dl"
-    ) as dl_pool:
-      futs = [dl_pool.submit(_download_one, t) for t in tasks]
-      for f in concurrent.futures.as_completed(futs):
-        try:
-          f.result()
-        except Exception:
-          pass
+    while not stop_event.is_set():
+      try:
+        batch = task_queue.get(timeout=0.5)
+      except queue.Empty:
+        continue
+      if batch is None:
+        break
+      for tup in batch:
+        while not stop_event.is_set():
+          try:
+            download_queue.put(tup, timeout=0.5)
+            break
+          except queue.Full:
+            continue
+        if stop_event.is_set():
+          break
   finally:
+    if stop_event.is_set():
+      while True:
+        try:
+          download_queue.get_nowait()
+          download_queue.task_done()
+        except queue.Empty:
+          break
+    for _ in dl_pool_threads:
+      while True:
+        try:
+          download_queue.put(None, timeout=0.5)
+          break
+        except queue.Full:
+          if not any(dt.is_alive() for dt in dl_pool_threads):
+            break
+    for dt in dl_pool_threads:
+      dt.join()
     for _ in ul_pool_threads:
       upload_queue.put(None)
     for ut in ul_pool_threads:
       ut.join()
     stats_stop.set()
     flusher.join(timeout=2)
+    _flush_pending_updates()
     with counter_lock:
       dl_b = counters["dl_bytes"]
       ul_b = counters["ul_bytes"]
