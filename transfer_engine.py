@@ -14,6 +14,7 @@ import os
 import queue
 import random
 import shutil
+import sqlite3
 import threading
 import time
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
@@ -180,6 +181,7 @@ class TransferEngine:
   PRUNE_THRESHOLD_TOTAL_FILES = 100_000
   PRUNE_BATCH_SIZE = 100_000
   PRUNE_TRIGGER_UPDATES = 50_000
+  POST_JOB_PRUNE_THRESHOLD = 10_000
   TASK_IPC_BATCH_SIZE = 64
 
   def __init__(
@@ -412,6 +414,7 @@ class TransferEngine:
     # Batched SQLite writer: collapses hundreds of per-file commits/sec into
     # bulk transactions and triggers atomic wave pruning for huge jobs.
     db_update_queue: queue.Queue[Optional[List[Dict[str, Any]]]] = queue.Queue()
+    db_writer_errors: List[str] = []
     in_flight_cond = threading.Condition()
     in_flight_state = {"count": 0}
 
@@ -433,6 +436,32 @@ class TransferEngine:
     def _enqueue_db_update(update: Dict[str, Any]) -> None:
       db_update_queue.put([update])
 
+    def _commit_with_retry(items: List[Dict[str, Any]]) -> bool:
+      max_db_attempts = 8
+      for attempt in range(max_db_attempts):
+        try:
+          self.db.batch_update_tasks(items)
+          return True
+        except sqlite3.OperationalError as exc:
+          if attempt < max_db_attempts - 1:
+            delay = min(5.0, 0.1 * (2 ** attempt))
+            logger.warning(
+                "Job %s: SQLite locked/busy during batch_update_tasks (%s); retrying in %.2fs",
+                job_id,
+                exc,
+                delay,
+            )
+            time.sleep(delay)
+          else:
+            logger.exception("Job %s: batch_update_tasks exhausted retries", job_id)
+            db_writer_errors.append(f"SQLite OperationalError: {exc}")
+            return False
+        except Exception as exc:
+          logger.exception("Job %s: unexpected error in _db_writer_loop", job_id)
+          db_writer_errors.append(f"DB writer error: {exc}")
+          return False
+      return False
+
     def _db_writer_loop() -> None:
       batch: List[Dict[str, Any]] = []
       last_flush = time.monotonic()
@@ -450,24 +479,25 @@ class TransferEngine:
             terminal_done += 1
           if st in ("verified", "skipped"):
             prunable_done += 1
-        self.db.batch_update_tasks(batch)
+        ok = _commit_with_retry(batch)
         batch.clear()
         last_flush = time.monotonic()
         if terminal_done:
           with in_flight_cond:
             in_flight_state["count"] = max(0, in_flight_state["count"] - terminal_done)
             in_flight_cond.notify_all()
-        completed_since_prune += prunable_done
-        if completed_since_prune >= self.PRUNE_TRIGGER_UPDATES:
-          completed_since_prune = 0
-          cur_job = self.db.get_job(job_id) or {}
-          if int(cur_job.get("total_files") or 0) >= self.PRUNE_THRESHOLD_TOTAL_FILES:
-            try:
-              self.db.prune_completed_tasks(
-                  job_id, max_rows=self.PRUNE_BATCH_SIZE
-              )
-            except Exception as exc:
-              logger.warning("Job %s: wave prune failed: %s", job_id, exc)
+        if ok:
+          completed_since_prune += prunable_done
+          if completed_since_prune >= self.PRUNE_TRIGGER_UPDATES:
+            completed_since_prune = 0
+            cur_job = self.db.get_job(job_id) or {}
+            if int(cur_job.get("total_files") or 0) >= self.PRUNE_THRESHOLD_TOTAL_FILES:
+              try:
+                self.db.prune_completed_tasks(
+                    job_id, max_rows=self.PRUNE_BATCH_SIZE
+                )
+              except Exception as exc:
+                logger.warning("Job %s: wave prune failed: %s", job_id, exc)
 
       while True:
         try:
@@ -797,44 +827,88 @@ class TransferEngine:
       # --------------------------------------------------------------
       # Step D: Drain persistent worker pool & flush DB updates
       # --------------------------------------------------------------
+      crashed_workers = 0
       if active_pool is not None:
         active_pool.close()
+        crashed_workers = int(getattr(active_pool, "crashed_workers", 0))
         active_pool = None
 
       # Flush all pending batched SQLite updates before finalizing job counts
       db_update_queue.put(None)
-      db_writer_thread.join(timeout=30)
+      while db_writer_thread.is_alive():
+        db_writer_thread.join(timeout=5.0)
+        if db_writer_thread.is_alive():
+          logger.info(
+              "Job %s: draining remaining %d DB update batch(es) before finalization",
+              job_id,
+              db_update_queue.qsize(),
+          )
 
       # Finalize job status with one authoritative count recomputation
       counts = self.db.recompute_job_counts(job_id)
+      total_files = int(counts.get("total_files", 0))
+      verified_files = int(counts.get("verified_files", 0))
+      skipped_files = int(counts.get("skipped_files", 0))
+      failed_files = int(counts.get("failed_files", 0))
+      total_manifests = int(counts.get("total_manifests", 0))
+      parsed_manifests = int(counts.get("parsed_manifests", 0))
+      failed_manifests = int(counts.get("failed_manifests", 0))
+      done_files = verified_files + skipped_files
+      incomplete_files = max(0, total_files - done_files - failed_files)
+      unparsed_manifests = max(0, total_manifests - parsed_manifests - failed_manifests)
+
       self.db.record_metric(
           job_id,
           rt.dl_meter.bytes_per_sec(),
           rt.ul_meter.bytes_per_sec(),
-          int(counts.get("verified_files", 0))
-          + int(counts.get("skipped_files", 0)),
-          int(counts.get("total_files", 0)),
+          done_files,
+          total_files,
       )
 
       if rt.stop_event.is_set():
         self._finalize_stopped(rt)
       else:
-        failed_total = int(counts.get("failed_files", 0)) + int(
-            counts.get("failed_manifests", 0)
+        is_fully_complete = (
+            failed_files == 0
+            and failed_manifests == 0
+            and incomplete_files == 0
+            and unparsed_manifests == 0
+            and crashed_workers == 0
+            and not db_writer_errors
         )
-        if failed_total == 0:
+        if is_fully_complete:
           self.db.update_job_status(job_id, "completed", finished=True)
           self._cleanup_job_staging(job_id)
         else:
+          err_parts: List[str] = []
+          if failed_files:
+            err_parts.append(f"{failed_files} failed file(s)")
+          if incomplete_files:
+            err_parts.append(f"{incomplete_files} incomplete/missing file(s)")
+          if failed_manifests:
+            err_parts.append(f"{failed_manifests} failed manifest(s)")
+          if unparsed_manifests:
+            err_parts.append(f"{unparsed_manifests} unparsed manifest(s)")
+          if crashed_workers:
+            err_parts.append(f"{crashed_workers} worker process crash(es)")
+          if db_writer_errors:
+            err_parts.append(f"DB writer error: {db_writer_errors[0]}")
           self.db.update_job_status(
               job_id,
               "completed_with_errors",
-              error_message=f"{failed_total} item(s) failed after retries.",
+              error_message="; ".join(err_parts) or "Job finished incomplete.",
               finished=True,
           )
           # Clean up any leftover empty staging directory
           if os.path.isdir(job_staging_dir) and not os.listdir(job_staging_dir):
             shutil.rmtree(job_staging_dir, ignore_errors=True)
+
+        # Compact completed task rows for large jobs so subsequent jobs stay fast
+        if total_files > self.POST_JOB_PRUNE_THRESHOLD:
+          try:
+            self.db.prune_all_completed_tasks(job_id)
+          except Exception as exc:
+            logger.warning("Job %s: post-job prune failed: %s", job_id, exc)
     finally:
       if active_pool is not None:
         try:
@@ -843,7 +917,8 @@ class TransferEngine:
           pass
       if db_writer_thread.is_alive():
         db_update_queue.put(None)
-        db_writer_thread.join(timeout=15)
+        while db_writer_thread.is_alive():
+          db_writer_thread.join(timeout=5.0)
       metrics_stop.set()
       metrics_thread.join(timeout=3)
       if parse_http_session is not None:
@@ -1396,6 +1471,7 @@ class _MultiProcessStreamingPool:
     self._rt = rt
     self._ipc_batch_size = max(1, ipc_batch_size)
     self._closed = False
+    self.crashed_workers = 0
 
     ctx = multiprocessing.get_context("spawn")
     self._mp_stop = ctx.Event()
@@ -1464,7 +1540,7 @@ class _MultiProcessStreamingPool:
           try:
             evt = self._event_q.get(timeout=0.2)
           except queue.Empty:
-            if not any(p.is_alive() for p in self._procs):
+            if not any(p.is_alive() for p in self._procs) and self._event_q.empty():
               break
             continue
 
@@ -1538,11 +1614,19 @@ class _MultiProcessStreamingPool:
       if self._rt.stop_event.is_set():
         self._mp_stop.set()
 
-    self._coord_thread.join()
     for p in self._procs:
-      p.join(timeout=10)
-      if p.is_alive():
-        p.terminate()
+      if self._rt.stop_event.is_set():
+        p.join(timeout=15)
+        if p.is_alive():
+          p.terminate()
+          p.join(timeout=5)
+      else:
+        p.join()
+      if p.exitcode not in (0, None) and not self._rt.stop_event.is_set():
+        self.crashed_workers += 1
+        logger.error("Worker process %s exited unexpectedly with code %s", p.pid, p.exitcode)
+
+    self._coord_thread.join()
     try:
       self._mp_task_queue.close()
       self._mp_task_queue.cancel_join_thread()

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -9,7 +11,12 @@ from typing import Any, Dict, Optional
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import (
+    FileResponse,
+    JSONResponse,
+    RedirectResponse,
+    StreamingResponse,
+)
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -467,10 +474,10 @@ def create_app(
         "metrics": db.get_metrics_history(job_id, limit=240),
     }
 
-  @app.get("/api/jobs/{job_id}/tasks")
-  def get_job_tasks(
+  @app.get("/api/jobs/{job_id}/manifests")
+  def get_job_manifests(
       job_id: str,
-      status: str = Query("all"),
+      completeness: str = Query("all"),
       search: str = Query(""),
       limit: int = Query(100, ge=1, le=500),
       offset: int = Query(0, ge=0),
@@ -478,10 +485,140 @@ def create_app(
     job = db.get_job(job_id)
     if not job:
       raise HTTPException(status_code=404, detail="Job not found")
+    rows, total = db.list_manifests_paginated(
+        job_id,
+        completeness=completeness,
+        search=search.strip() or None,
+        limit=limit,
+        offset=offset,
+    )
+    return {"manifests": rows, "total": total, "limit": limit, "offset": offset}
+
+  @app.get("/api/jobs/{job_id}/tasks")
+  def get_job_tasks(
+      job_id: str,
+      status: str = Query("all"),
+      search: str = Query(""),
+      manifest_id: Optional[int] = Query(None, ge=1),
+      limit: int = Query(100, ge=1, le=500),
+      offset: int = Query(0, ge=0),
+  ) -> Dict[str, Any]:
+    job = db.get_job(job_id)
+    if not job:
+      raise HTTPException(status_code=404, detail="Job not found")
     tasks, total = db.list_tasks(
-        job_id, status=status, search=search.strip() or None, limit=limit, offset=offset
+        job_id,
+        status=status,
+        search=search.strip() or None,
+        manifest_id=manifest_id,
+        limit=limit,
+        offset=offset,
     )
     return {"tasks": tasks, "total": total, "limit": limit, "offset": offset}
+
+  @app.get("/api/jobs/{job_id}/report/manifests.csv")
+  def export_manifests_csv(
+      job_id: str,
+      only_incomplete: bool = Query(False),
+  ) -> StreamingResponse:
+    job = db.get_job(job_id)
+    if not job:
+      raise HTTPException(status_code=404, detail="Job not found")
+
+    def _generate():
+      buf = io.StringIO()
+      writer = csv.writer(buf)
+      writer.writerow([
+          "manifest_id",
+          "manifest_url",
+          "status",
+          "segment_count",
+          "expected_files",
+          "verified_files",
+          "skipped_files",
+          "failed_files",
+          "missing_files",
+          "complete",
+          "error",
+      ])
+      yield buf.getvalue()
+      buf.seek(0)
+      buf.truncate(0)
+      for m in db.iter_manifest_report_rows(job_id, only_incomplete=only_incomplete):
+        writer.writerow([
+            m["id"],
+            m["url"],
+            m["status"],
+            m["segment_count"],
+            m.get("expected_files", 0),
+            m.get("verified_files", 0),
+            m.get("skipped_files", 0),
+            m.get("failed_files", 0),
+            m.get("missing_files", 0),
+            "true" if m.get("is_complete") else "false",
+            m.get("error") or "",
+        ])
+        yield buf.getvalue()
+        buf.seek(0)
+        buf.truncate(0)
+
+    return StreamingResponse(
+        _generate(),
+        media_type="text/csv",
+        headers={
+            "Content-Disposition": f'attachment; filename="manifests_{job_id}.csv"'
+        },
+    )
+
+  @app.get("/api/jobs/{job_id}/report/missing-segments.csv")
+  def export_missing_segments_csv(job_id: str) -> StreamingResponse:
+    job = db.get_job(job_id)
+    if not job:
+      raise HTTPException(status_code=404, detail="Job not found")
+
+    def _generate():
+      buf = io.StringIO()
+      writer = csv.writer(buf)
+      writer.writerow([
+          "manifest_id",
+          "manifest_url",
+          "task_id",
+          "segment_url",
+          "gcs_object_path",
+          "status",
+          "attempts",
+          "last_error",
+      ])
+      yield buf.getvalue()
+      buf.seek(0)
+      buf.truncate(0)
+      for row in db.iter_missing_segments(job_id):
+        writer.writerow([
+            row.get("manifest_id") or "",
+            row.get("manifest_url") or "",
+            row.get("task_id") or "",
+            row.get("segment_url") or "",
+            row.get("gcs_object_path") or "",
+            row.get("status") or "",
+            row.get("attempts") or 0,
+            row.get("last_error") or "",
+        ])
+        yield buf.getvalue()
+        buf.seek(0)
+        buf.truncate(0)
+
+    return StreamingResponse(
+        _generate(),
+        media_type="text/csv",
+        headers={
+            "Content-Disposition": f'attachment; filename="missing_segments_{job_id}.csv"'
+        },
+    )
+
+  @app.post("/api/maintenance/compact")
+  def compact_database() -> Dict[str, Any]:
+    stats = db.compact_completed_jobs()
+    return {"ok": True, **stats}
 
   @app.post("/api/jobs/{job_id}/pause")
   def pause_job(job_id: str) -> Dict[str, Any]:

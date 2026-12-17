@@ -17,8 +17,14 @@
     aggressiveness: "aggressive",
     taskStatusFilter: "all",
     taskSearch: "",
+    taskManifestId: null,
+    taskManifestUrl: "",
     taskOffset: 0,
     taskLimit: 50,
+    manifestCompleteness: "all",
+    manifestSearch: "",
+    manifestOffset: 0,
+    manifestLimit: 50,
     selectedFile: null,
     settingsLoaded: false,
     pollTimer: null,
@@ -47,6 +53,14 @@
     const mbps = Number(bps || 0) / (1024 * 1024);
     if (mbps >= 100) return `${mbps.toFixed(1)} MB/s`;
     return `${mbps.toFixed(2)} MB/s`;
+  }
+
+  function fmtPct(done, total) {
+    const d = Number(done || 0);
+    const t = Number(total || 0);
+    if (t <= 0) return "0.0";
+    if (d >= t) return "100.0";
+    return Math.min(99.9, (d / t) * 100).toFixed(1);
   }
 
   function statusBadge(status) {
@@ -128,8 +142,10 @@
     } else if (j.status === "cancelled") {
       btns.push(`<button type="button" class="btn btn-tonal btn-xs" data-job-id="${j.id}" data-action="resume">Resume</button>`);
     }
-    if ((j.failed_files || 0) > 0 || (j.failed_manifests || 0) > 0 || j.status === "failed") {
-      btns.push(`<button type="button" class="btn btn-tonal btn-xs" data-job-id="${j.id}" data-action="retry">Retry Failed</button>`);
+    const done = (j.verified_files || 0) + (j.skipped_files || 0);
+    const hasIncomplete = (j.total_files || 0) > 0 && done < (j.total_files || 0) && !["running", "parsing", "pending"].includes(j.status);
+    if ((j.failed_files || 0) > 0 || (j.failed_manifests || 0) > 0 || j.status === "failed" || j.status === "completed_with_errors" || hasIncomplete) {
+      btns.push(`<button type="button" class="btn btn-tonal btn-xs" data-job-id="${j.id}" data-action="retry">Retry Incomplete</button>`);
     }
     btns.push(`<button type="button" class="btn btn-outlined btn-xs" data-job-id="${j.id}" data-action="edit">Edit / Re-run</button>`);
     btns.push(`<button type="button" class="btn btn-outlined btn-xs" data-job-id="${j.id}" data-action="clone">Clone</button>`);
@@ -268,7 +284,7 @@
     // KPI Cards
     const totalFiles = Number(summary.total_files || 0);
     const doneFiles = Number(summary.verified_files || 0) + Number(summary.skipped_files || 0);
-    const pct = totalFiles > 0 ? ((doneFiles / totalFiles) * 100).toFixed(1) : "0.0";
+    const pct = fmtPct(doneFiles, totalFiles);
 
     $("kpiManifests").textContent = Number(summary.total_manifests || 0).toLocaleString();
     $("kpiManifestsSub").textContent = `${totalFiles.toLocaleString()} total files discovered`;
@@ -361,16 +377,16 @@
       return;
     }
     try {
-      const data = await apiJson(`/api/jobs/${state.selectedJobId}`);
+      const data = await apiJson(`/api/jobs/${state.selectedJobId}?manifest_limit=1`);
       renderJobDetail(data);
-      await refreshJobTasks();
+      await Promise.all([refreshJobManifests(), refreshJobTasks()]);
     } catch {
       // Job may have been deleted
     }
   }
 
   function renderJobDetail(data) {
-    const { job, live, manifests, metrics } = data;
+    const { job, live, metrics } = data;
     $("detailEmpty").classList.add("hidden");
     $("detailContent").classList.remove("hidden");
 
@@ -378,8 +394,9 @@
     const modeStr = job.bypass_parsing ? "Direct (bypass parsing)" : "MPD Parser";
     const procs = job.worker_processes || 1;
     const cpuCap = job.cpu_limit_pct || 85;
+    const errPart = job.error_message ? ` • ${job.error_message}` : "";
     $("detailJobMeta").textContent =
-      `ID: ${job.id} • gs://${job.bucket_name}${job.gcs_prefix ? "/" + job.gcs_prefix : ""} • ${modeStr} • ${procs} proc(s), ${job.download_workers} DL / ${job.upload_workers} UL • CPU cap ${cpuCap}%`;
+      `ID: ${job.id} • gs://${job.bucket_name}${job.gcs_prefix ? "/" + job.gcs_prefix : ""} • ${modeStr} • ${procs} proc(s), ${job.download_workers} DL / ${job.upload_workers} UL • CPU cap ${cpuCap}%${errPart}`;
 
     // Action buttons
     $("detailActions").innerHTML = buildJobActionButtons(job);
@@ -404,51 +421,83 @@
     $("cntFailed").textContent = failed.toLocaleString();
     $("cntPending").textContent = pending.toLocaleString();
 
-    const pct = total ? ((verified / total) * 100).toFixed(1) : "0.0";
+    const pct = fmtPct(verified, total);
     $("detailProgressText").textContent = `${verified.toLocaleString()} / ${total.toLocaleString()} files verified (${pct}%)`;
     $("detailSpeedText").textContent = `DL ${fmtSpeed(live.download_bps)} • UL ${fmtSpeed(live.upload_bps)} • ${live.active_downloads} DL / ${live.active_uploads} UL active`;
 
-    const manifestsTotal = Number(data.manifests_total ?? job.total_manifests ?? manifests.length);
+    const manifestsTotal = Number(data.manifests_total ?? job.total_manifests ?? 0);
     $("tabManifestCount").textContent = manifestsTotal.toLocaleString();
-    $("tabTaskCount").textContent = total;
-
-    // Manifests table
-    let mRowsHtml = manifests
-      .map(
-        (m) => `
-      <tr>
-        <td class="mono-cell">${escapeHtml(m.url)}</td>
-        <td>${statusBadge(m.status)}</td>
-        <td>${m.segment_count}</td>
-        <td class="${m.error ? "err-cell" : ""}">${escapeHtml(m.error || m.warnings || "OK")}</td>
-      </tr>
-    `
-      )
-      .join("");
-    if (manifestsTotal > manifests.length) {
-      mRowsHtml += `
-      <tr>
-        <td colspan="4" class="empty-state">Showing ${manifests.length.toLocaleString()} of ${manifestsTotal.toLocaleString()} manifests (failed manifests shown first)</td>
-      </tr>
-    `;
-    }
-    $("manifestsTbody").innerHTML = mRowsHtml;
+    $("tabTaskCount").textContent = total.toLocaleString();
 
     drawSpeedChart(metrics);
   }
 
+  async function refreshJobManifests() {
+    if (!state.selectedJobId) return;
+    const params = new URLSearchParams({
+      completeness: state.manifestCompleteness,
+      search: state.manifestSearch,
+      limit: String(state.manifestLimit),
+      offset: String(state.manifestOffset),
+    });
+    const res = await apiJson(`/api/jobs/${state.selectedJobId}/manifests?${params}`);
+    const tbody = $("manifestsTbody");
+    if (!res.manifests.length) {
+      tbody.innerHTML = `<tr><td colspan="7" class="empty-state">No manifests match the current filter.</td></tr>`;
+    } else {
+      tbody.innerHTML = res.manifests
+        .map((m) => {
+          const exp = Number(m.expected_files || 0);
+          const done = Number(m.done_files ?? ((m.verified_files || 0) + (m.skipped_files || 0)));
+          const fail = Number(m.failed_files || 0);
+          const miss = Number(m.missing_files ?? Math.max(0, exp - done - fail));
+          const detailText = m.error || m.warnings || (m.is_complete ? "Complete" : (m.status === "parsed" ? `${miss} incomplete` : m.status));
+          return `
+            <tr>
+              <td class="mono-cell">${escapeHtml(m.url)}</td>
+              <td>${statusBadge(m.status)}</td>
+              <td>${exp.toLocaleString()}</td>
+              <td>${done.toLocaleString()}</td>
+              <td class="${fail > 0 ? "err-cell" : ""}">${fail.toLocaleString()}</td>
+              <td class="${miss > 0 ? "err-cell" : ""}">${miss.toLocaleString()}</td>
+              <td class="${m.error ? "err-cell" : ""}">
+                <div>${escapeHtml(detailText)}</div>
+                <button type="button" class="btn btn-outlined btn-xs" data-inspect-manifest="${m.id}" data-manifest-url="${escapeHtml(m.url)}" data-has-missing="${(miss > 0 || fail > 0) ? "1" : "0"}">Inspect Tasks</button>
+              </td>
+            </tr>
+          `;
+        })
+        .join("");
+    }
+    const start = res.total === 0 ? 0 : res.offset + 1;
+    const end = Math.min(res.total, res.offset + res.manifests.length);
+    $("manifestsPageInfo").textContent = `Showing ${start}–${end} of ${res.total.toLocaleString()}`;
+    $("manifestsPrevBtn").disabled = res.offset === 0;
+    $("manifestsNextBtn").disabled = end >= res.total;
+  }
+
   async function refreshJobTasks() {
     if (!state.selectedJobId) return;
+    const banner = $("activeManifestFilter");
+    if (state.taskManifestId) {
+      banner.classList.remove("hidden");
+      $("activeManifestLabel").textContent = `Filtered to MPD #${state.taskManifestId}: ${state.taskManifestUrl}`;
+    } else {
+      banner.classList.add("hidden");
+    }
     const params = new URLSearchParams({
       status: state.taskStatusFilter,
       search: state.taskSearch,
       limit: String(state.taskLimit),
       offset: String(state.taskOffset),
     });
+    if (state.taskManifestId) {
+      params.set("manifest_id", String(state.taskManifestId));
+    }
     const res = await apiJson(`/api/jobs/${state.selectedJobId}/tasks?${params}`);
     const tbody = $("tasksTbody");
     if (!res.tasks.length) {
-      tbody.innerHTML = `<tr><td colspan="6" class="empty-state">No tasks match the current filter.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="7" class="empty-state">No tasks match the current filter.</td></tr>`;
     } else {
       tbody.innerHTML = res.tasks
         .map(
@@ -456,6 +505,7 @@
         <tr>
           <td>${statusBadge(t.status)}</td>
           <td class="mono-cell" title="${escapeHtml(t.url)}">${escapeHtml(t.gcs_object_path)}</td>
+          <td class="mono-cell">${escapeHtml(t.manifest_url || (t.manifest_id ? `#${t.manifest_id}` : "--"))}</td>
           <td>${t.size_bytes ? fmtBytes(t.size_bytes) : "--"}</td>
           <td class="mono-cell">${escapeHtml(t.crc32c_b64 || "--")}</td>
           <td>${t.attempts}/${t.max_retries}</td>
@@ -954,8 +1004,93 @@
       const card = e.target.closest(".job-item");
       if (!card) return;
       state.selectedJobId = card.dataset.jobId;
+      state.taskManifestId = null;
+      state.taskManifestUrl = "";
       state.taskOffset = 0;
+      state.manifestOffset = 0;
       poll();
+    });
+
+    $("compactDbBtn").addEventListener("click", async () => {
+      const btn = $("compactDbBtn");
+      btn.disabled = true;
+      btn.textContent = "Compacting...";
+      try {
+        const res = await apiJson("/api/maintenance/compact", { method: "POST" });
+        btn.textContent = `Pruned ${Number(res.rows_pruned || 0).toLocaleString()} rows`;
+        setTimeout(() => { btn.textContent = "Compact DB"; }, 3000);
+        poll();
+      } catch {
+        btn.textContent = "Compact DB";
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    // Manifest filters, pagination, CSV export & drill-down
+    $("manifestFilterPills").addEventListener("click", (e) => {
+      const pill = e.target.closest(".pill");
+      if (!pill) return;
+      $("manifestFilterPills").querySelectorAll(".pill").forEach((p) => p.classList.remove("active"));
+      pill.classList.add("active");
+      state.manifestCompleteness = pill.dataset.completeness;
+      state.manifestOffset = 0;
+      refreshJobManifests();
+    });
+
+    let mSearchDebounce;
+    $("manifestSearchInput").addEventListener("input", () => {
+      clearTimeout(mSearchDebounce);
+      mSearchDebounce = setTimeout(() => {
+        state.manifestSearch = $("manifestSearchInput").value.trim();
+        state.manifestOffset = 0;
+        refreshJobManifests();
+      }, 250);
+    });
+
+    $("manifestsPrevBtn").addEventListener("click", () => {
+      state.manifestOffset = Math.max(0, state.manifestOffset - state.manifestLimit);
+      refreshJobManifests();
+    });
+    $("manifestsNextBtn").addEventListener("click", () => {
+      state.manifestOffset += state.manifestLimit;
+      refreshJobManifests();
+    });
+
+    $("exportManifestsCsvBtn").addEventListener("click", () => {
+      if (!state.selectedJobId) return;
+      const onlyInc = state.manifestCompleteness === "incomplete" ? "true" : "false";
+      window.location.href = `/api/jobs/${state.selectedJobId}/report/manifests.csv?only_incomplete=${onlyInc}`;
+    });
+    $("exportMissingCsvBtn").addEventListener("click", () => {
+      if (!state.selectedJobId) return;
+      window.location.href = `/api/jobs/${state.selectedJobId}/report/missing-segments.csv`;
+    });
+
+    $("manifestsTbody").addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-inspect-manifest]");
+      if (!btn) return;
+      state.taskManifestId = Number(btn.dataset.inspectManifest);
+      state.taskManifestUrl = btn.dataset.manifestUrl || "";
+      state.taskStatusFilter = btn.dataset.hasMissing === "1" ? "incomplete" : "all";
+      state.taskOffset = 0;
+      $("taskFilterPills").querySelectorAll(".pill").forEach((p) => {
+        p.classList.toggle("active", p.dataset.status === state.taskStatusFilter);
+      });
+      document.querySelectorAll(".sub-tab-btn").forEach((b) => {
+        b.classList.toggle("active", b.dataset.subtab === "tasksPane");
+      });
+      document.querySelectorAll(".sub-pane").forEach((p) => {
+        p.classList.toggle("active", p.id === "tasksPane");
+      });
+      refreshJobTasks();
+    });
+
+    $("clearManifestFilterBtn").addEventListener("click", () => {
+      state.taskManifestId = null;
+      state.taskManifestUrl = "";
+      state.taskOffset = 0;
+      refreshJobTasks();
     });
 
     // Job detail actions

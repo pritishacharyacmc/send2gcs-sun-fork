@@ -432,4 +432,9 @@ def run_worker_shard(
       ul_b = counters["ul_bytes"]
     event_queue.put(("stats", worker_idx, dl_b, ul_b, 0, 0, 0))
     event_queue.put(("worker_done", worker_idx))
+    try:
+      event_queue.close()
+      event_queue.join_thread()
+    except Exception:
+      pass
     http_session.close()

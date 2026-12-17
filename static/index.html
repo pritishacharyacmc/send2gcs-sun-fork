@@ -255,7 +255,10 @@
               <h2>All Transfer Jobs</h2>
               <p class="card-subtitle">Persisted in SQLite — pause, resume, stop, edit &amp; re-run, clone, or delete any job</p>
             </div>
-            <span class="badge badge-neutral" id="jobCountBadge">0 jobs</span>
+            <div class="detail-actions">
+              <button type="button" id="compactDbBtn" class="btn btn-outlined btn-xs" title="Prune completed task rows from finished jobs and reclaim SQLite space">Compact DB</button>
+              <span class="badge badge-neutral" id="jobCountBadge">0 jobs</span>
+            </div>
           </div>
           <div class="jobs-toolbar">
             <div class="filter-pills" id="jobFilterPills">
@@ -324,25 +327,53 @@
             </div>
 
             <div id="manifestsPane" class="sub-pane active">
+              <div class="task-toolbar">
+                <div class="filter-pills" id="manifestFilterPills">
+                  <button type="button" class="pill active" data-completeness="all">All</button>
+                  <button type="button" class="pill" data-completeness="incomplete">Incomplete</button>
+                  <button type="button" class="pill pill-red" data-completeness="failed">Failed</button>
+                  <button type="button" class="pill" data-completeness="complete">Complete</button>
+                </div>
+                <div class="detail-actions">
+                  <input id="manifestSearchInput" type="search" placeholder="Filter MPD URL..." />
+                  <button type="button" id="exportManifestsCsvBtn" class="btn btn-outlined btn-xs">Export MPD CSV</button>
+                  <button type="button" id="exportMissingCsvBtn" class="btn btn-outlined btn-xs">Export Missing Segments</button>
+                </div>
+              </div>
               <div class="table-wrap">
                 <table class="data-table">
                   <thead>
                     <tr>
                       <th>MPD Manifest URL</th>
                       <th>Status</th>
-                      <th>Files</th>
-                      <th>Details</th>
+                      <th>Expected</th>
+                      <th>Done</th>
+                      <th>Failed</th>
+                      <th>Missing</th>
+                      <th>Details / Action</th>
                     </tr>
                   </thead>
                   <tbody id="manifestsTbody"></tbody>
                 </table>
               </div>
+              <div class="pagination-row">
+                <span id="manifestsPageInfo">Showing 0–0 of 0</span>
+                <div>
+                  <button type="button" id="manifestsPrevBtn" class="btn btn-outlined btn-xs">Previous</button>
+                  <button type="button" id="manifestsNextBtn" class="btn btn-outlined btn-xs">Next</button>
+                </div>
+              </div>
             </div>
 
             <div id="tasksPane" class="sub-pane">
+              <div id="activeManifestFilter" class="alert alert-success hidden" style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                <span id="activeManifestLabel">Filtered to MPD</span>
+                <button type="button" id="clearManifestFilterBtn" class="btn btn-outlined btn-xs">Show All MPDs</button>
+              </div>
               <div class="task-toolbar">
                 <div class="filter-pills" id="taskFilterPills">
                   <button type="button" class="pill active" data-status="all">All</button>
+                  <button type="button" class="pill" data-status="incomplete">Incomplete</button>
                   <button type="button" class="pill" data-status="verified">Verified</button>
                   <button type="button" class="pill" data-status="uploading">Uploading</button>
                   <button type="button" class="pill" data-status="downloading">Downloading</button>
@@ -350,7 +381,7 @@
                   <button type="button" class="pill" data-status="skipped">Skipped</button>
                   <button type="button" class="pill pill-red" data-status="failed">Failed</button>
                 </div>
-                <input id="taskSearchInput" type="search" placeholder="Search URL, GCS path, or error..." />
+                <input id="taskSearchInput" type="search" placeholder="Search URL, MPD, GCS path, or error..." />
               </div>
 
               <div class="table-wrap">
@@ -359,6 +390,7 @@
                     <tr>
                       <th>Status</th>
                       <th>GCS Object Path</th>
+                      <th>Parent MPD</th>
                       <th>Size</th>
                       <th>CRC32C</th>
                       <th>Attempts</th>

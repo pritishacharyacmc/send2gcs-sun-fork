@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import base64
+import csv
 import http.server
+import io
 import multiprocessing
 import os
 import queue
 import socketserver
+import sqlite3
 import threading
 import time
 from types import SimpleNamespace
@@ -531,5 +534,396 @@ def test_multiprocess_worker_streaming_ipc(tmp_path):
     for p in procs:
       if p.is_alive():
         p.terminate()
+    server.shutdown()
+    server.server_close()
+
+
+# ------------------------------------------------------------------
+# Helper HTTP server for per-MPD / completion / compaction tests
+# ------------------------------------------------------------------
+def _start_fixture_server(files: Dict[str, bytes]):
+  class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+      data = files.get(self.path)
+      if data is None:
+        self.send_response(404)
+        self.end_headers()
+        return
+      self.send_response(200)
+      self.send_header("Content-Length", str(len(data)))
+      self.end_headers()
+      self.wfile.write(data)
+
+    def log_message(self, format, *args):
+      pass
+
+  class ThreadedTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    allow_reuse_address = True
+
+  server = ThreadedTCPServer(("127.0.0.1", 0), Handler)
+  port = server.server_address[1]
+  t = threading.Thread(target=server.serve_forever, daemon=True)
+  t.start()
+  return server, port
+
+
+# ------------------------------------------------------------------
+# 6. Strict Completion Gate & Retry Incomplete Tasks
+# ------------------------------------------------------------------
+def test_strict_completion_gate_and_retry_incomplete(tmp_path):
+  files = {f"/direct/seg-{i}.m4s": f"SEG_{i}_".encode() + os.urandom(64) for i in range(4)}
+  server, port = _start_fixture_server(files)
+  fake_gcs = ListableFakeGCSClient()
+  app = create_app(
+      db_path=str(tmp_path / "strict.db"),
+      staging_dir=str(tmp_path / "staging"),
+      storage_client_factory=lambda _mode, _pool: fake_gcs,
+  )
+
+  orig_dl = TransferEngine._download_task
+
+  def _drop_seg_3(self, rt, task, *args, **kwargs):
+    if task["url"].endswith("seg-3.m4s"):
+      return None  # Leave task in 'pending' with 0 failed_files
+    return orig_dl(self, rt, task, *args, **kwargs)
+
+  TransferEngine._download_task = _drop_seg_3  # type: ignore[method-assign]
+  try:
+    with TestClient(app) as client:
+      assert client.post(
+          "/api/login", json={"username": "admin", "password": "password"}
+      ).status_code == 200
+      urls = "\n".join(f"http://127.0.0.1:{port}/direct/seg-{i}.m4s" for i in range(4))
+      r = client.post(
+          "/api/jobs",
+          data={
+              "bucket_name": "strict-bkt",
+              "gcs_prefix": "p",
+              "urls_text": urls,
+              "bypass_parsing": "true",
+              "download_workers": "2",
+              "upload_workers": "2",
+              "skip_existing": "false",
+          },
+      )
+      assert r.status_code == 200
+      jid = r.json()["job_id"]
+
+      deadline = time.time() + 15.0
+      job1 = None
+      while time.time() < deadline:
+        job1 = client.get(f"/api/jobs/{jid}").json()["job"]
+        if job1["status"] in ("completed", "completed_with_errors", "failed"):
+          break
+        time.sleep(0.1)
+
+      assert job1 is not None
+      assert job1["status"] == "completed_with_errors", job1
+      assert job1["verified_files"] == 3
+      assert job1["failed_files"] == 0
+      assert "incomplete/missing" in (job1.get("error_message") or "")
+
+      # Restore downloader and retry incomplete tasks
+      TransferEngine._download_task = orig_dl  # type: ignore[method-assign]
+      retry_resp = client.post(f"/api/jobs/{jid}/retry-failed")
+      assert retry_resp.status_code == 200
+      assert retry_resp.json()["retried_tasks"] >= 1
+
+      deadline = time.time() + 15.0
+      job2 = None
+      while time.time() < deadline:
+        job2 = client.get(f"/api/jobs/{jid}").json()["job"]
+        if job2["status"] in ("completed", "completed_with_errors", "failed"):
+          break
+        time.sleep(0.1)
+
+      assert job2 is not None and job2["status"] == "completed", job2
+      assert job2["verified_files"] == 4
+      assert job2["total_files"] == 4
+  finally:
+    TransferEngine._download_task = orig_dl  # type: ignore[method-assign]
+    server.shutdown()
+    server.server_close()
+
+
+# ------------------------------------------------------------------
+# 7. DB Writer Retries Transient SQLite OperationalError
+# ------------------------------------------------------------------
+def test_db_writer_retries_transient_sqlite_lock(tmp_path):
+  files = {f"/retry/seg-{i}.m4s": f"DATA_{i}_".encode() + os.urandom(64) for i in range(4)}
+  server, port = _start_fixture_server(files)
+  fake_gcs = ListableFakeGCSClient()
+  app = create_app(
+      db_path=str(tmp_path / "retry_db.db"),
+      staging_dir=str(tmp_path / "staging"),
+      storage_client_factory=lambda _mode, _pool: fake_gcs,
+  )
+
+  orig_batch = StateDB.batch_update_tasks
+  call_state = {"calls": 0}
+
+  def _flaky_once(self, updates):
+    call_state["calls"] += 1
+    if call_state["calls"] == 1:
+      raise sqlite3.OperationalError("database is locked")
+    return orig_batch(self, updates)
+
+  StateDB.batch_update_tasks = _flaky_once  # type: ignore[method-assign]
+  try:
+    with TestClient(app) as client:
+      assert client.post(
+          "/api/login", json={"username": "admin", "password": "password"}
+      ).status_code == 200
+      urls = "\n".join(f"http://127.0.0.1:{port}/retry/seg-{i}.m4s" for i in range(4))
+      r = client.post(
+          "/api/jobs",
+          data={
+              "bucket_name": "retry-bkt",
+              "urls_text": urls,
+              "bypass_parsing": "true",
+              "download_workers": "2",
+              "upload_workers": "2",
+              "skip_existing": "false",
+          },
+      )
+      assert r.status_code == 200
+      jid = r.json()["job_id"]
+      deadline = time.time() + 15.0
+      final_job = None
+      while time.time() < deadline:
+        final_job = client.get(f"/api/jobs/{jid}").json()["job"]
+        if final_job["status"] in ("completed", "completed_with_errors", "failed"):
+          break
+        time.sleep(0.1)
+
+      assert call_state["calls"] >= 2
+      assert final_job is not None and final_job["status"] == "completed", final_job
+      assert final_job["verified_files"] == 4
+  finally:
+    StateDB.batch_update_tasks = orig_batch  # type: ignore[method-assign]
+    server.shutdown()
+    server.server_close()
+
+
+# ------------------------------------------------------------------
+# 8. Per-MPD Reconciliation, Traceability & CSV Exports
+# ------------------------------------------------------------------
+def test_per_mpd_traceability_and_csv_reports(tmp_path):
+  mpd_tpl = """<?xml version="1.0" encoding="utf-8"?>
+  <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT4S">
+    <Period>
+      <AdaptationSet>
+        <SegmentTemplate timescale="1000" duration="2000"
+                         initialization="init.mp4" media="seg-$Number$.m4s" startNumber="1"/>
+        <Representation id="1" bandwidth="500000"/>
+      </AdaptationSet>
+    </Period>
+  </MPD>""".encode("utf-8")
+
+  files = {
+      "/good/manifest.mpd": mpd_tpl,
+      "/good/init.mp4": b"GOOD_INIT_" + os.urandom(32),
+      "/good/seg-1.m4s": b"GOOD_S1_" + os.urandom(32),
+      "/good/seg-2.m4s": b"GOOD_S2_" + os.urandom(32),
+      "/bad/manifest.mpd": mpd_tpl,
+      "/bad/init.mp4": b"BAD_INIT_" + os.urandom(32),
+      "/bad/seg-1.m4s": b"BAD_S1_" + os.urandom(32),
+      # /bad/seg-2.m4s intentionally omitted -> 404
+  }
+  server, port = _start_fixture_server(files)
+  fake_gcs = ListableFakeGCSClient()
+  app = create_app(
+      db_path=str(tmp_path / "trace.db"),
+      staging_dir=str(tmp_path / "staging"),
+      storage_client_factory=lambda _mode, _pool: fake_gcs,
+  )
+
+  try:
+    with TestClient(app) as client:
+      assert client.post(
+          "/api/login", json={"username": "admin", "password": "password"}
+      ).status_code == 200
+      good_url = f"http://127.0.0.1:{port}/good/manifest.mpd"
+      bad_url = f"http://127.0.0.1:{port}/bad/manifest.mpd"
+      r = client.post(
+          "/api/jobs",
+          data={
+              "bucket_name": "trace-bkt",
+              "gcs_prefix": "shows",
+              "urls_text": f"{good_url}\n{bad_url}",
+              "download_workers": "4",
+              "upload_workers": "4",
+              "max_retries": "1",
+              "skip_existing": "false",
+          },
+      )
+      assert r.status_code == 200
+      jid = r.json()["job_id"]
+      deadline = time.time() + 15.0
+      final_job = None
+      while time.time() < deadline:
+        final_job = client.get(f"/api/jobs/{jid}").json()["job"]
+        if final_job["status"] in ("completed", "completed_with_errors", "failed"):
+          break
+        time.sleep(0.1)
+
+      assert final_job is not None and final_job["status"] == "completed_with_errors"
+      assert final_job["verified_files"] == 7
+      assert final_job["failed_files"] == 1
+
+      inc_res = client.get(f"/api/jobs/{jid}/manifests?completeness=incomplete").json()
+      assert inc_res["total"] == 1
+      bad_m = inc_res["manifests"][0]
+      assert bad_m["url"] == bad_url
+      assert bad_m["expected_files"] == 4
+      assert bad_m["verified_files"] == 3
+      assert bad_m["failed_files"] == 1
+      assert bad_m["missing_files"] == 0
+      assert bad_m["is_complete"] is False
+
+      comp_res = client.get(f"/api/jobs/{jid}/manifests?completeness=complete").json()
+      assert comp_res["total"] == 1
+      assert comp_res["manifests"][0]["url"] == good_url
+      assert comp_res["manifests"][0]["is_complete"] is True
+
+      tasks_res = client.get(
+          f"/api/jobs/{jid}/tasks?manifest_id={bad_m['id']}&status=incomplete"
+      ).json()
+      assert tasks_res["total"] == 1
+      assert tasks_res["tasks"][0]["url"].endswith("/bad/seg-2.m4s")
+      assert tasks_res["tasks"][0]["manifest_url"] == bad_url
+
+      m_csv = client.get(f"/api/jobs/{jid}/report/manifests.csv")
+      assert m_csv.status_code == 200
+      m_rows = list(csv.DictReader(io.StringIO(m_csv.text)))
+      assert len(m_rows) == 2
+      by_url = {row["manifest_url"]: row for row in m_rows}
+      assert by_url[good_url]["complete"] == "true"
+      assert by_url[bad_url]["complete"] == "false"
+      assert by_url[bad_url]["failed_files"] == "1"
+
+      s_csv = client.get(f"/api/jobs/{jid}/report/missing-segments.csv")
+      assert s_csv.status_code == 200
+      s_rows = list(csv.DictReader(io.StringIO(s_csv.text)))
+      assert len(s_rows) == 1
+      assert s_rows[0]["manifest_url"] == bad_url
+      assert s_rows[0]["segment_url"].endswith("/bad/seg-2.m4s")
+      assert s_rows[0]["status"] == "failed"
+  finally:
+    server.shutdown()
+    server.server_close()
+
+
+# ------------------------------------------------------------------
+# 9. Post-Job Auto-Compaction & Maintenance Compact Endpoint
+# ------------------------------------------------------------------
+def test_post_job_compaction_and_maintenance_endpoint(tmp_path):
+  mpd_tpl = """<?xml version="1.0" encoding="utf-8"?>
+  <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT4S">
+    <Period>
+      <AdaptationSet>
+        <SegmentTemplate timescale="1000" duration="2000"
+                         initialization="init.mp4" media="seg-$Number$.m4s" startNumber="1"/>
+        <Representation id="1" bandwidth="500000"/>
+      </AdaptationSet>
+    </Period>
+  </MPD>""".encode("utf-8")
+
+  files = {
+      "/good/manifest.mpd": mpd_tpl,
+      "/good/init.mp4": b"GOOD_INIT_" + os.urandom(32),
+      "/good/seg-1.m4s": b"GOOD_S1_" + os.urandom(32),
+      "/good/seg-2.m4s": b"GOOD_S2_" + os.urandom(32),
+      "/bad/manifest.mpd": mpd_tpl,
+      "/bad/init.mp4": b"BAD_INIT_" + os.urandom(32),
+      "/bad/seg-1.m4s": b"BAD_S1_" + os.urandom(32),
+  }
+  server, port = _start_fixture_server(files)
+  fake_gcs = ListableFakeGCSClient()
+  db_path = str(tmp_path / "compact.db")
+  app = create_app(
+      db_path=db_path,
+      staging_dir=str(tmp_path / "staging"),
+      storage_client_factory=lambda _mode, _pool: fake_gcs,
+  )
+
+  orig_threshold = TransferEngine.POST_JOB_PRUNE_THRESHOLD
+  TransferEngine.POST_JOB_PRUNE_THRESHOLD = 4
+  try:
+    with TestClient(app) as client:
+      assert client.post(
+          "/api/login", json={"username": "admin", "password": "password"}
+      ).status_code == 200
+      good_url = f"http://127.0.0.1:{port}/good/manifest.mpd"
+      bad_url = f"http://127.0.0.1:{port}/bad/manifest.mpd"
+      r = client.post(
+          "/api/jobs",
+          data={
+              "bucket_name": "cmp-bkt",
+              "urls_text": f"{good_url}\n{bad_url}",
+              "download_workers": "4",
+              "upload_workers": "4",
+              "max_retries": "1",
+              "skip_existing": "false",
+          },
+      )
+      assert r.status_code == 200
+      jid = r.json()["job_id"]
+      deadline = time.time() + 15.0
+      final_job = None
+      while time.time() < deadline:
+        final_job = client.get(f"/api/jobs/{jid}").json()["job"]
+        if final_job["status"] in ("completed", "completed_with_errors", "failed"):
+          break
+        time.sleep(0.1)
+
+      assert final_job is not None and final_job["status"] == "completed_with_errors"
+      assert final_job["verified_files"] == 7
+      assert final_job["failed_files"] == 1
+      assert final_job["total_files"] == 8
+
+      # Auto-compaction pruned all 7 verified rows while preserving the 1 failed row
+      db = StateDB(db_path)
+      all_tasks, task_total = db.list_tasks(jid)
+      assert task_total == 1
+      assert all_tasks[0]["status"] == "failed"
+
+      # Per-MPD counts stay exact even after tasks pruning
+      manifests = db.list_manifests(jid)
+      assert len(manifests) == 2
+      by_url = {m["url"]: m for m in manifests}
+      assert by_url[good_url]["verified_files"] == 4
+      assert by_url[good_url]["is_complete"] is True
+      assert by_url[bad_url]["verified_files"] == 3
+      assert by_url[bad_url]["failed_files"] == 1
+
+      # Legacy completed job with zeroed expected_files -> compact endpoint backfills & prunes
+      legacy_jid = db.create_job("legacy", ["https://legacy.test/m.mpd"], "cmp-bkt")
+      m = db.get_pending_manifests(legacy_jid)[0]
+      db.mark_manifest_parsed(
+          m["id"],
+          legacy_jid,
+          [("https://legacy.test/1.m4s", "1.m4s"), ("https://legacy.test/2.m4s", "2.m4s")],
+          3,
+      )
+      t_rows = db.get_tasks_by_status(legacy_jid, ["pending"])
+      db.batch_update_tasks([
+          {"task_id": t["id"], "status": "verified", "attempts": 1, "size_bytes": 100, "clear_local_path": True, "clear_error": True}
+          for t in t_rows
+      ])
+      with db.transaction() as conn:
+        conn.execute("UPDATE manifests SET expected_files=0 WHERE id=?", (m["id"],))
+      db.update_job_status(legacy_jid, "completed", finished=True)
+
+      cmp_resp = client.post("/api/maintenance/compact")
+      assert cmp_resp.status_code == 200
+      cmp_data = cmp_resp.json()
+      assert cmp_data["manifests_backfilled"] >= 1
+      assert cmp_data["rows_pruned"] >= 2
+      assert db.get_job(legacy_jid)["verified_files"] == 2
+      assert db.list_manifests(legacy_jid)[0]["expected_files"] == 2
+      assert db.list_tasks(legacy_jid)[1] == 0
+  finally:
+    TransferEngine.POST_JOB_PRUNE_THRESHOLD = orig_threshold
     server.shutdown()
     server.server_close()
