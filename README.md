@@ -56,30 +56,7 @@ Additional flags: `--no-systemd`, `--no-sysctl`, `--skip-apt`, `--skip-tests`.
 
 ---
 
-## GCP Automated VM + IAP + Passphrase Deploy (`deploy_gcp_vm.sh`)
-
-For a private GCE VM with an auto-generated Web UI passphrase stored in **Secret Manager** and **Identity-Aware Proxy (IAP)** firewall/IAM configured automatically:
-
-```bash
-chmod +x deploy_gcp_vm.sh
-./deploy_gcp_vm.sh \
-  --project <PROJECT_ID> \
-  --zone asia-south1-a \
-  --vm-name send2gcs-vm
-```
-
-Retrieve the generated passphrase and open the IAP tunnel to `http://localhost:7879`:
-
-```bash
-gcloud secrets versions access latest --secret=send2gcs-vm-ui-passphrase --project=<PROJECT_ID>
-gcloud compute start-iap-tunnel send2gcs-vm 7879 --local-host-port=localhost:7879 --zone=asia-south1-a --project=<PROJECT_ID>
-```
-
-Pass `--rotate-passphrase` to generate and sync a new passphrase, or `--start-tunnel` to open the IAP tunnel immediately after deployment.
-
----
-
-## GCP VM Recommendations
+## GCP VM Recommendations & Instance Sizing
 
 1. Attach a Service Account to the VM with `roles/storage.objectAdmin` (or `storage.objects.create` + `storage.objects.get`) on the target GCS bucket and `storage-rw` / `cloud-platform` OAuth scope.
 2. Co-locate the VM in the **same GCP region** as the destination GCS bucket for lowest upload RTT.
@@ -88,6 +65,48 @@ Pass `--rotate-passphrase` to generate and sync a new passphrase, or `--start-tu
    gcloud compute ssh <VM_NAME> --zone=<ZONE> -- -L 7879:localhost:7879
    ```
    Then open `http://localhost:7879` and sign in (default `admin` / `password` — change immediately via **Change Password** in the top bar).
+
+### Minimum & Maximum Instance Size
+
+| Tier | Machine Type (GCP) | vCPU / RAM | Local Disk | Recommended Preset / Workers | Best For |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Minimum** | `n2-standard-4` | 4 vCPU / 16 GB | 50–100 GB `pd-ssd` or `hyperdisk-balanced` | `Eco` / `Balanced` (1–2 procs, 24–64 DL/UL streams) | Smaller batches (~1K–5K MPDs); 2-vCPU VMs are only suitable for light testing |
+| **Recommended (Production)** | `n2-standard-8` or `c3-standard-8` | 8 vCPU / 32 GB | 100–200 GB `pd-ssd` or `hyperdisk-balanced` | `Aggressive` / `Turbo` (4–8 procs, 128–256 DL/UL streams) | Sustained high-throughput jobs (10K–50K MPDs) |
+| **Maximum Effective (Single VM)** | `n2-standard-16` / `c3-standard-16` (up to `n2-standard-32` / `c3-standard-22`) | 16–32 vCPU / 64–128 GB | 200+ GB `pd-ssd` or `hyperdisk-balanced` | Custom up to app cap (**16 procs**, **512 DL / 512 UL streams**) | Max single-VM throughput; extra cores give headroom for FastAPI, SQLite writer, and TLS/TCP |
+
+> **Why not scale above 16–32 vCPUs on a single VM?**
+> The application enforces hard caps of `worker_processes = 16` and `512` download / `512` upload streams per VM, uses a single SQLite writer thread, and will typically hit upstream CDN/origin rate limits before saturating larger machines. Above **50,000 MPDs**, scale **horizontally** across multiple VMs using disjoint CSV batches.
+
+---
+
+## Avoiding Database Clogging (SQLite Maintenance)
+
+`send2gcs` includes built-in SQLite WAL optimizations and automatic row pruning:
+- **In-flight wave bounds & live pruning:** Jobs cap live in-flight rows (`MAX_IN_FLIGHT_TASKS = 250,000`) and prune completed (`verified`/`skipped`) task rows in `100,000`-row chunks every `50,000` updates once a job exceeds `100,000` total files.
+- **Post-job auto-compaction:** Finished jobs with more than `10,000` files automatically prune completed task rows and run `PRAGMA incremental_vacuum` + `PRAGMA wal_checkpoint(TRUNCATE)` while preserving per-job and per-MPD summary counters.
+
+To prevent SQLite bloat or lock contention over long-running production runs:
+
+1. **Run `Compact DB` between large or cancelled jobs:** Click **Compact DB** in the UI job list header (or call `POST /api/maintenance/compact`) to prune completed task rows from finished/cancelled jobs, backfill legacy manifest counters, and truncate the WAL file.
+2. **Export reconciliation reports and delete old finished jobs:** Download `/api/jobs/{job_id}/report/manifests.csv` or `/api/jobs/{job_id}/report/missing-segments.csv` if needed for audit, then delete old jobs from the UI (uses chunked 50,000-row deletes to avoid DB locking).
+3. **Store SQLite and staging on SSDs:** Use `pd-ssd` or `hyperdisk-balanced` (never `pd-standard` HDDs, which bottleneck WAL checkpoints and high-concurrency I/O).
+4. **Run one large job at a time per VM:** Avoid running multiple concurrent multi-million-segment jobs on the same instance so they do not contend on the single SQLite writer.
+5. **Optional offline full `VACUUM`:** If disk usage remains high after bulk deletions (or on a DB created before incremental auto-vacuum), run:
+   ```bash
+   sudo systemctl stop send2gcs
+   sqlite3 /opt/send2gcs/data/state.db "PRAGMA wal_checkpoint(TRUNCATE); VACUUM;"
+   sudo systemctl start send2gcs
+   ```
+
+---
+
+## Maximum MPD Size & Batch Limits (Parsed in One Go)
+
+| Limit Dimension | Limit / Sweet Spot | Details |
+| :--- | :--- | :--- |
+| **Max URL list upload per job** | **100 MB** | Maximum multipart upload/paste size (`max_part_size=100 MB`) for `.csv`, `.txt`, or `.tsv` manifest lists. |
+| **Max MPDs per single job** | **Up to 50,000 MPDs** (sweet spot: **10,000–25,000**) | Designed and tested for up to 50,000 MPDs in one job (e.g., ~175M segments at ~3,500 segments/MPD). Automatically streamed in adaptive waves of **64–256 MPDs** (`TARGET_WAVE_TASKS = 150,000`, `MAX_IN_FLIGHT_TASKS = 250,000`) to keep RAM and SQLite bounded. Above 50,000 MPDs, split into batches across multiple jobs or VMs. |
+| **Max individual `.mpd` XML size** | **~20–50 MB** (`< 100,000` segments per MPD) | Each `.mpd` is fetched in memory (`30s` HTTP timeout) and parsed with `xml.etree.ElementTree`. Typical VOD manifests (KB to ~5–10 MB, 1K–50K segments) parse cleanly in milliseconds. For unusually massive manifests beyond ~50 MB or 100K segments, pre-extract segment URLs and use **Bypass MPD parsing** (up to 100 MB URL list per job). |
 
 ---
 
