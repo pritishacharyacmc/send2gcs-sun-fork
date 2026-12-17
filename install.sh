@@ -247,4 +247,8 @@ echo ""
 ok "Installation complete!"
 echo "  Install dir : ${INSTALL_DIR}"
 echo "  Web UI      : http://$(hostname -f 2>/dev/null || hostname):${PORT}"
-echo "  Default auth: ${AUTH_USER} / ${AUTH_PASS}  (change immediately via 'Change Password' in the UI)"
+if [[ "${AUTH_PASS}" == "password" ]]; then
+  echo "  Default auth: ${AUTH_USER} / ${AUTH_PASS}  (change immediately via 'Change Password' in the UI)"
+else
+  echo "  Default auth: ${AUTH_USER} / <redacted>  (configured via --auth-pass)"
+fi

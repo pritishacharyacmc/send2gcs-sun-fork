@@ -56,6 +56,29 @@ Additional flags: `--no-systemd`, `--no-sysctl`, `--skip-apt`, `--skip-tests`.
 
 ---
 
+## GCP Automated VM + IAP + Passphrase Deploy (`deploy_gcp_vm.sh`)
+
+For a private GCE VM with an auto-generated Web UI passphrase stored in **Secret Manager** and **Identity-Aware Proxy (IAP)** firewall/IAM configured automatically:
+
+```bash
+chmod +x deploy_gcp_vm.sh
+./deploy_gcp_vm.sh \
+  --project <PROJECT_ID> \
+  --zone asia-south1-a \
+  --vm-name send2gcs-vm
+```
+
+Retrieve the generated passphrase and open the IAP tunnel to `http://localhost:7879`:
+
+```bash
+gcloud secrets versions access latest --secret=send2gcs-vm-ui-passphrase --project=<PROJECT_ID>
+gcloud compute start-iap-tunnel send2gcs-vm 7879 --local-host-port=localhost:7879 --zone=asia-south1-a --project=<PROJECT_ID>
+```
+
+Pass `--rotate-passphrase` to generate and sync a new passphrase, or `--start-tunnel` to open the IAP tunnel immediately after deployment.
+
+---
+
 ## GCP VM Recommendations
 
 1. Attach a Service Account to the VM with `roles/storage.objectAdmin` (or `storage.objects.create` + `storage.objects.get`) on the target GCS bucket and `storage-rw` / `cloud-platform` OAuth scope.

@@ -299,6 +299,17 @@ class TransferEngine:
   # Job lifecycle controls
   # ------------------------------------------------------------------
   def start_job(self, job_id: str) -> bool:
+    stopping_thread: Optional[threading.Thread] = None
+    with self._lock:
+      existing = self._runtimes.get(job_id)
+      if existing and existing.thread and existing.thread.is_alive():
+        if not existing.stop_event.is_set():
+          return False
+        stopping_thread = existing.thread
+
+    if stopping_thread is not None:
+      stopping_thread.join(timeout=30.0)
+
     with self._lock:
       existing = self._runtimes.get(job_id)
       if existing and existing.thread and existing.thread.is_alive():
