@@ -15,6 +15,7 @@ Runs on **port `7879`** by default.
   - `Content-Length` validation + hardware-accelerated **CRC32C** computed on the fly during download.
   - Server-side `checksum="crc32c"` enforcement on GCS upload + post-upload `size` & `crc32c` verification.
   - **Immediate local file cleanup** after GCS verification succeeds + bounded staging queue so local disk never fills up.
+  - **Cross-MPD segment deduplication**: automatically groups multi-variant MPDs (e.g., `_sd`, `_hd`, `_dlb`) by parent title directory, keeps them in the same parsing wave, downloads/uploads each shared segment once (when using the same bucket and `gcs_prefix`), and fans out status/reconciliation across every referencing MPD (`deduped_files` in UI & CSV reports, `shared_manifest_urls` in missing-segment exports).
   - Deterministic task interleaving across bitrate tiers to avoid sawtooth throughput dips.
 - **Multi-Process Throughput + Adaptive CPU Guard**:
   - Spawns `1–16` isolated worker processes (breaking the Python GIL across multi-core VMs) with up to `512` parallel download/upload streams.

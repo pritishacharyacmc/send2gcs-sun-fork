@@ -927,3 +927,311 @@ def test_post_job_compaction_and_maintenance_endpoint(tmp_path):
     TransferEngine.POST_JOB_PRUNE_THRESHOLD = orig_threshold
     server.shutdown()
     server.server_close()
+
+
+# ------------------------------------------------------------------
+# 10. Cross-MPD Deduplication, Title Wave Co-Location & Single Download
+# ------------------------------------------------------------------
+def _make_variant_mpd(rep_ids: list) -> bytes:
+  reps = "\n".join(
+      f'<Representation id="{rid}" bandwidth="{500000 * int(rid)}"/>'
+      for rid in rep_ids
+  )
+  return f"""<?xml version="1.0" encoding="utf-8"?>
+  <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT4S">
+    <Period>
+      <AdaptationSet>
+        <SegmentTemplate timescale="1000" duration="2000"
+                         initialization="v$RepresentationID$/init.mp4"
+                         media="v$RepresentationID$/seg-$Number$.m4s"
+                         startNumber="1"/>
+        {reps}
+      </AdaptationSet>
+    </Period>
+  </MPD>""".encode("utf-8")
+
+
+def _start_counting_fixture_server(files: Dict[str, bytes]):
+  counts: Dict[str, int] = {}
+  lock = threading.Lock()
+
+  class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+      with lock:
+        counts[self.path] = counts.get(self.path, 0) + 1
+      data = files.get(self.path)
+      if data is None:
+        self.send_response(404)
+        self.end_headers()
+        return
+      self.send_response(200)
+      self.send_header("Content-Length", str(len(data)))
+      self.end_headers()
+      self.wfile.write(data)
+
+    def log_message(self, format, *args):
+      pass
+
+  class ThreadedTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    allow_reuse_address = True
+
+  server = ThreadedTCPServer(("127.0.0.1", 0), Handler)
+  port = server.server_address[1]
+  t = threading.Thread(target=server.serve_forever, daemon=True)
+  t.start()
+  return server, port, counts, lock
+
+
+def test_cross_mpd_dedup_wave_colocation_and_single_download(tmp_path):
+  # 20 titles x 3 variants (_sd: rep 1; _hd: reps 1,2; _dlb: reps 1,2,3)
+  # SD has 4 files (mpd + 3 segs), HD has 7 files (mpd + 6 segs, 3 shared w/ SD),
+  # DLB has 10 files (mpd + 9 segs, 6 shared w/ SD+HD).
+  # Per title: 12 unique URLs total (3 mpds + 9 segs), 9 redundant references.
+  sd_xml = _make_variant_mpd(["1"])
+  hd_xml = _make_variant_mpd(["1", "2"])
+  dlb_xml = _make_variant_mpd(["1", "2", "3"])
+
+  files: Dict[str, bytes] = {}
+  sd_urls = []
+  hd_urls = []
+  dlb_urls = []
+  segment_paths = []
+  for i in range(20):
+    base = f"/title{i:02d}"
+    files[f"{base}/t_sd.mpd"] = sd_xml
+    files[f"{base}/t_hd.mpd"] = hd_xml
+    files[f"{base}/t_dlb.mpd"] = dlb_xml
+    for rid in ("1", "2", "3"):
+      for fname in ("init.mp4", "seg-1.m4s", "seg-2.m4s"):
+        p = f"{base}/v{rid}/{fname}"
+        files[p] = f"{base}_{rid}_{fname}_".encode() + os.urandom(32)
+        segment_paths.append(p)
+    sd_urls.append(f"{base}/t_sd.mpd")
+    hd_urls.append(f"{base}/t_hd.mpd")
+    dlb_urls.append(f"{base}/t_dlb.mpd")
+
+  server, port, req_counts, req_lock = _start_counting_fixture_server(files)
+  fake_gcs = ListableFakeGCSClient()
+  app = create_app(
+      db_path=str(tmp_path / "dedup.db"),
+      staging_dir=str(tmp_path / "staging"),
+      storage_client_factory=lambda _mode, _pool: fake_gcs,
+  )
+
+  orig_min = TransferEngine.MANIFEST_WAVE_MIN
+  orig_max = TransferEngine.MANIFEST_WAVE_MAX
+  TransferEngine.MANIFEST_WAVE_MIN = 4
+  TransferEngine.MANIFEST_WAVE_MAX = 4
+  try:
+    with TestClient(app) as client:
+      assert client.post(
+          "/api/login", json={"username": "admin", "password": "password"}
+      ).status_code == 200
+
+      # Worst-case ordering: all SD first, then all HD, then all DLB
+      ordered_urls = [f"http://127.0.0.1:{port}{p}" for p in (sd_urls + hd_urls + dlb_urls)]
+      r = client.post(
+          "/api/jobs",
+          data={
+              "bucket_name": "dedup-bkt",
+              "gcs_prefix": "catalog",
+              "name": "Cross-MPD Dedup",
+              "urls_text": "\n".join(ordered_urls),
+              "download_workers": "6",
+              "upload_workers": "6",
+              "skip_existing": "false",
+          },
+      )
+      assert r.status_code == 200
+      jid = r.json()["job_id"]
+
+      deadline = time.time() + 30.0
+      final_job = None
+      while time.time() < deadline:
+        final_job = client.get(f"/api/jobs/{jid}").json()["job"]
+        if final_job["status"] in ("completed", "completed_with_errors", "failed"):
+          break
+        time.sleep(0.1)
+
+      assert final_job is not None and final_job["status"] == "completed", final_job
+      assert final_job["total_manifests"] == 60
+      assert final_job["parsed_manifests"] == 60
+      # 20 titles * 12 unique files = 240 unique files, 20 * (3 + 6) = 180 deduped refs
+      assert final_job["total_files"] == 240
+      assert final_job["verified_files"] == 240
+      assert final_job["deduped_files"] == 180
+      assert len(fake_gcs.buckets["dedup-bkt"].objects) == 240
+
+      # Every single segment file was downloaded EXACTLY ONCE (no duplicate downloads!)
+      with req_lock:
+        for sp in segment_paths:
+          assert req_counts.get(sp, 0) == 1, f"{sp} fetched {req_counts.get(sp, 0)} times"
+
+      # Every MPD reports complete with exact expected & shared counts
+      m_res = client.get(f"/api/jobs/{jid}/manifests?limit=100").json()
+      assert m_res["total"] == 60
+      for m in m_res["manifests"]:
+        assert m["is_complete"] is True, m
+        assert m["verified_files"] == m["expected_files"]
+        assert m["failed_files"] == 0
+        if m["url"].endswith("t_sd.mpd"):
+          assert m["expected_files"] == 4
+          assert m["deduped_files"] == 0
+        elif m["url"].endswith("t_hd.mpd"):
+          assert m["expected_files"] == 7
+          assert m["deduped_files"] == 3
+        elif m["url"].endswith("t_dlb.mpd"):
+          assert m["expected_files"] == 10
+          assert m["deduped_files"] == 6
+  finally:
+    TransferEngine.MANIFEST_WAVE_MIN = orig_min
+    TransferEngine.MANIFEST_WAVE_MAX = orig_max
+    server.shutdown()
+    server.server_close()
+
+
+# ------------------------------------------------------------------
+# 11. Shared-Segment Failure Reconciliation, Reports, Retry & Prune
+# ------------------------------------------------------------------
+def test_cross_mpd_shared_segment_failure_reconciliation_and_retry(tmp_path):
+  sd_xml = _make_variant_mpd(["1"])
+  hd_xml = _make_variant_mpd(["1", "2"])
+
+  missing_path = "/ep1/v1/seg-2.m4s"
+  missing_bytes = b"RESTORED_SHARED_SEG_" + os.urandom(32)
+  files: Dict[str, bytes] = {
+      "/ep1/t_sd.mpd": sd_xml,
+      "/ep1/t_hd.mpd": hd_xml,
+      "/ep1/v1/init.mp4": b"V1_INIT_" + os.urandom(32),
+      "/ep1/v1/seg-1.m4s": b"V1_S1_" + os.urandom(32),
+      # /ep1/v1/seg-2.m4s intentionally omitted on Run 1 (shared by SD & HD)
+      "/ep1/v2/init.mp4": b"V2_INIT_" + os.urandom(32),
+      "/ep1/v2/seg-1.m4s": b"V2_S1_" + os.urandom(32),
+      "/ep1/v2/seg-2.m4s": b"V2_S2_" + os.urandom(32),
+  }
+  server, port, _counts, _lock = _start_counting_fixture_server(files)
+  fake_gcs = ListableFakeGCSClient()
+  db_path = str(tmp_path / "shared_fail.db")
+  app = create_app(
+      db_path=db_path,
+      staging_dir=str(tmp_path / "staging"),
+      storage_client_factory=lambda _mode, _pool: fake_gcs,
+  )
+
+  orig_threshold = TransferEngine.POST_JOB_PRUNE_THRESHOLD
+  TransferEngine.POST_JOB_PRUNE_THRESHOLD = 4
+  try:
+    with TestClient(app) as client:
+      assert client.post(
+          "/api/login", json={"username": "admin", "password": "password"}
+      ).status_code == 200
+      sd_url = f"http://127.0.0.1:{port}/ep1/t_sd.mpd"
+      hd_url = f"http://127.0.0.1:{port}/ep1/t_hd.mpd"
+      r = client.post(
+          "/api/jobs",
+          data={
+              "bucket_name": "shared-bkt",
+              "gcs_prefix": "shows",
+              "urls_text": f"{sd_url}\n{hd_url}",
+              "download_workers": "4",
+              "upload_workers": "4",
+              "max_retries": "1",
+              "skip_existing": "false",
+          },
+      )
+      assert r.status_code == 200
+      jid = r.json()["job_id"]
+
+      deadline = time.time() + 15.0
+      job1 = None
+      while time.time() < deadline:
+        job1 = client.get(f"/api/jobs/{jid}").json()["job"]
+        if job1["status"] in ("completed", "completed_with_errors", "failed"):
+          break
+        time.sleep(0.1)
+
+      assert job1 is not None and job1["status"] == "completed_with_errors", job1
+      # 8 unique files total (2 mpds + 3 v1 + 3 v2), 3 shared deduped, 7 verified, 1 failed
+      assert job1["total_files"] == 8
+      assert job1["verified_files"] == 7
+      assert job1["failed_files"] == 1
+      assert job1["deduped_files"] == 3
+
+      # BOTH SD and HD must show failed_files=1 and appear under completeness=incomplete
+      inc = client.get(f"/api/jobs/{jid}/manifests?completeness=incomplete").json()
+      assert inc["total"] == 2
+      by_url = {m["url"]: m for m in inc["manifests"]}
+      assert by_url[sd_url]["failed_files"] == 1
+      assert by_url[sd_url]["is_complete"] is False
+      assert by_url[hd_url]["failed_files"] == 1
+      assert by_url[hd_url]["deduped_files"] == 3
+      assert by_url[hd_url]["is_complete"] is False
+
+      # Drilling into HD's incomplete tasks must return the shared failed segment
+      hd_id = by_url[hd_url]["id"]
+      hd_inc_tasks = client.get(
+          f"/api/jobs/{jid}/tasks?manifest_id={hd_id}&status=incomplete"
+      ).json()
+      assert hd_inc_tasks["total"] == 1
+      assert hd_inc_tasks["tasks"][0]["url"].endswith(missing_path)
+
+      # CSV reports must reflect deduped_files and shared_manifest_urls
+      m_csv = list(csv.DictReader(io.StringIO(
+          client.get(f"/api/jobs/{jid}/report/manifests.csv").text
+      )))
+      m_csv_by_url = {row["manifest_url"]: row for row in m_csv}
+      assert m_csv_by_url[sd_url]["complete"] == "false"
+      assert m_csv_by_url[hd_url]["complete"] == "false"
+      assert m_csv_by_url[hd_url]["deduped_files"] == "3"
+
+      s_csv = list(csv.DictReader(io.StringIO(
+          client.get(f"/api/jobs/{jid}/report/missing-segments.csv").text
+      )))
+      assert len(s_csv) == 1
+      assert s_csv[0]["segment_url"].endswith(missing_path)
+      assert hd_url in s_csv[0]["shared_manifest_urls"]
+
+      # Auto-compaction pruned verified rows, preserving the 1 failed task & its ref
+      db = StateDB(db_path)
+      with db.transaction() as conn:
+        mtr_cnt_before = conn.execute(
+            "SELECT COUNT(*) FROM manifest_task_refs WHERE job_id=?", (jid,)
+        ).fetchone()[0]
+      assert mtr_cnt_before == 1
+
+      # Restore missing shared segment and retry
+      files[missing_path] = missing_bytes
+      assert client.post(f"/api/jobs/{jid}/retry-failed").status_code == 200
+
+      deadline = time.time() + 15.0
+      job2 = None
+      while time.time() < deadline:
+        job2 = client.get(f"/api/jobs/{jid}").json()["job"]
+        if job2["status"] in ("completed", "completed_with_errors", "failed"):
+          break
+        time.sleep(0.1)
+
+      assert job2 is not None and job2["status"] == "completed", job2
+      assert job2["verified_files"] == 8
+      assert job2["failed_files"] == 0
+
+      manifests2 = {m["url"]: m for m in db.list_manifests(jid)}
+      assert manifests2[sd_url]["is_complete"] is True
+      assert manifests2[sd_url]["verified_files"] == 4
+      assert manifests2[hd_url]["is_complete"] is True
+      assert manifests2[hd_url]["verified_files"] == 7
+
+      # Post-job compaction cleaned up BOTH tasks and manifest_task_refs
+      with db.transaction() as conn:
+        t_left = conn.execute(
+            "SELECT COUNT(*) FROM tasks WHERE job_id=?", (jid,)
+        ).fetchone()[0]
+        mtr_left = conn.execute(
+            "SELECT COUNT(*) FROM manifest_task_refs WHERE job_id=?", (jid,)
+        ).fetchone()[0]
+      assert t_left == 0
+      assert mtr_left == 0
+  finally:
+    TransferEngine.POST_JOB_PRUNE_THRESHOLD = orig_threshold
+    server.shutdown()
+    server.server_close()

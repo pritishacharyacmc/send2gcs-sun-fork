@@ -31,6 +31,12 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
 }
 
 
+def manifest_dir_key(url: str) -> str:
+  """Return a normalized parent-directory key for grouping variant MPDs together."""
+  base = (url or "").strip().split("?", 1)[0].split("#", 1)[0]
+  return base.rsplit("/", 1)[0].lower() if "/" in base else base.lower()
+
+
 class StateDB:
   """Thread-safe SQLite store (WAL mode) for jobs, manifests, tasks, and metrics."""
 
@@ -109,6 +115,7 @@ class StateDB:
             verified_files INTEGER NOT NULL DEFAULT 0,
             skipped_files INTEGER NOT NULL DEFAULT 0,
             failed_files INTEGER NOT NULL DEFAULT 0,
+            deduped_files INTEGER NOT NULL DEFAULT 0,
             bytes_downloaded INTEGER NOT NULL DEFAULT 0,
             bytes_uploaded INTEGER NOT NULL DEFAULT 0,
             archived_total_files INTEGER NOT NULL DEFAULT 0,
@@ -133,6 +140,7 @@ class StateDB:
             verified_files INTEGER NOT NULL DEFAULT 0,
             skipped_files INTEGER NOT NULL DEFAULT 0,
             failed_files INTEGER NOT NULL DEFAULT 0,
+            deduped_files INTEGER NOT NULL DEFAULT 0,
             warnings TEXT,
             error TEXT,
             updated_at REAL NOT NULL
@@ -159,6 +167,15 @@ class StateDB:
           );
           CREATE INDEX IF NOT EXISTS idx_tasks_job_status ON tasks(job_id, status);
           CREATE INDEX IF NOT EXISTS idx_tasks_manifest ON tasks(manifest_id);
+
+          CREATE TABLE IF NOT EXISTS manifest_task_refs (
+            job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+            task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            manifest_id INTEGER NOT NULL REFERENCES manifests(id) ON DELETE CASCADE,
+            PRIMARY KEY (task_id, manifest_id)
+          );
+          CREATE INDEX IF NOT EXISTS idx_mtr_manifest ON manifest_task_refs(manifest_id, task_id);
+          CREATE INDEX IF NOT EXISTS idx_mtr_job ON manifest_task_refs(job_id);
 
           CREATE TABLE IF NOT EXISTS metrics_history (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -211,6 +228,7 @@ class StateDB:
           "archived_skipped_files",
           "archived_bytes_downloaded",
           "archived_bytes_uploaded",
+          "deduped_files",
       ):
         if col_name not in cols:
           conn.execute(
@@ -226,6 +244,7 @@ class StateDB:
           "verified_files",
           "skipped_files",
           "failed_files",
+          "deduped_files",
       ):
         if m_col not in m_cols:
           conn.execute(
@@ -406,18 +425,27 @@ class StateDB:
             ],
         )
         inserted_direct = conn.total_changes - before_changes
+        deduped_direct = max(0, len(direct_tasks) - inserted_direct)
         conn.execute(
-            "UPDATE manifests SET expected_files=? WHERE id=?",
-            (inserted_direct, manifest_id),
+            "UPDATE manifests SET expected_files=?, deduped_files=? WHERE id=?",
+            (inserted_direct, deduped_direct, manifest_id),
         )
         conn.execute(
-            "UPDATE jobs SET total_files=? WHERE id=?",
-            (inserted_direct, job_id),
+            "UPDATE jobs SET total_files=?, deduped_files=? WHERE id=?",
+            (inserted_direct, deduped_direct, job_id),
         )
       else:
+        # Group variant MPDs from the same parent directory contiguously while
+        # preserving first-seen directory order so wave parsing co-locates them.
+        grouped_urls: Dict[str, List[str]] = {}
+        for u in manifest_urls:
+          grouped_urls.setdefault(manifest_dir_key(u), []).append(u)
+        ordered_manifest_urls = [
+            u for group in grouped_urls.values() for u in group
+        ]
         conn.executemany(
             "INSERT INTO manifests(job_id, url, status, updated_at) VALUES (?, ?, 'pending', ?)",
-            [(job_id, u, now) for u in manifest_urls],
+            [(job_id, u, now) for u in ordered_manifest_urls],
         )
     return job_id
 
@@ -557,12 +585,13 @@ class StateDB:
         )
 
       if reset_all_tasks:
+        conn.execute("DELETE FROM manifest_task_refs WHERE job_id=?", (job_id,))
         if not job.get("bypass_parsing"):
           conn.execute("DELETE FROM tasks WHERE job_id=?", (job_id,))
           conn.execute(
               "UPDATE manifests SET status='pending', segment_count=0,"
               " expected_files=0, verified_files=0, skipped_files=0,"
-              " failed_files=0, warnings=NULL, error=NULL, updated_at=?"
+              " failed_files=0, deduped_files=0, warnings=NULL, error=NULL, updated_at=?"
               " WHERE job_id=?",
               (now, job_id),
           )
@@ -574,13 +603,13 @@ class StateDB:
           )
           conn.execute(
               "UPDATE manifests SET verified_files=0, skipped_files=0,"
-              " failed_files=0, updated_at=? WHERE job_id=?",
+              " failed_files=0, deduped_files=0, updated_at=? WHERE job_id=?",
               (now, job_id),
           )
         conn.execute("DELETE FROM metrics_history WHERE job_id=?", (job_id,))
         conn.execute(
             "UPDATE jobs SET status='pending', finished_at=NULL,"
-            " error_message=NULL,"
+            " error_message=NULL, deduped_files=0,"
             " archived_total_files=0, archived_downloaded_files=0,"
             " archived_verified_files=0, archived_skipped_files=0,"
             " archived_bytes_downloaded=0, archived_bytes_uploaded=0,"
@@ -725,6 +754,8 @@ class StateDB:
         )
 
   def delete_job(self, job_id: str) -> None:
+    with self.transaction() as conn:
+      conn.execute("DELETE FROM manifest_task_refs WHERE job_id=?", (job_id,))
     while True:
       with self.transaction() as conn:
         cur = conn.execute(
@@ -883,6 +914,7 @@ class StateDB:
       # Accumulate per-job and per-manifest deltas and split updates into fast-paths
       job_deltas: Dict[str, List[int]] = {}
       manifest_deltas: Dict[int, List[int]] = {}
+      changed_task_deltas: Dict[int, Tuple[int, int, int]] = {}
       verified_rows: List[Tuple[Any, ...]] = []
       skipped_rows: List[Tuple[Any, ...]] = []
       other_updates: List[Dict[str, Any]] = []
@@ -924,14 +956,16 @@ class StateDB:
             d[4] += (new_size if new_is_dl else 0) - (old_size if old_is_dl else 0)
             d[5] += (new_size if new_is_ver else 0) - (old_size if old_is_ver else 0)
 
-            if mid > 0 and (ver_delta or skip_delta or fail_delta):
-              md = manifest_deltas.get(mid)
-              if md is None:
-                md = [0, 0, 0]
-                manifest_deltas[mid] = md
-              md[0] += ver_delta
-              md[1] += skip_delta
-              md[2] += fail_delta
+            if ver_delta or skip_delta or fail_delta:
+              changed_task_deltas[tid] = (ver_delta, skip_delta, fail_delta)
+              if mid > 0:
+                md = manifest_deltas.get(mid)
+                if md is None:
+                  md = [0, 0, 0]
+                  manifest_deltas[mid] = md
+                md[0] += ver_delta
+                md[1] += skip_delta
+                md[2] += fail_delta
 
         status_val = u.get("status")
         if (
@@ -1051,6 +1085,29 @@ class StateDB:
               (d[0], d[1], d[1], d[2], d[3], d[4], d[5], now, jid),
           )
 
+      # Fan out status deltas to secondary manifests referencing shared tasks
+      # (do NOT double-count job_deltas — jobs tracks unique files only).
+      if changed_task_deltas:
+        c_tids = list(changed_task_deltas.keys())
+        for i in range(0, len(c_tids), 900):
+          chunk = c_tids[i : i + 900]
+          ph = ",".join("?" for _ in chunk)
+          sec_rows = conn.execute(
+              f"SELECT task_id, manifest_id FROM manifest_task_refs WHERE task_id IN ({ph})",
+              chunk,
+          ).fetchall()
+          for sr in sec_rows:
+            s_tid = int(sr["task_id"])
+            s_mid = int(sr["manifest_id"])
+            v_d, s_d, f_d = changed_task_deltas[s_tid]
+            md = manifest_deltas.get(s_mid)
+            if md is None:
+              md = [0, 0, 0]
+              manifest_deltas[s_mid] = md
+            md[0] += v_d
+            md[1] += s_d
+            md[2] += f_d
+
       m_update_rows = [
           (md[0], md[1], md[2], now, mid)
           for mid, md in manifest_deltas.items()
@@ -1122,6 +1179,12 @@ class StateDB:
           (cnt, ver_cnt, ver_cnt, skip_cnt, ver_bytes, ver_bytes, now, job_id),
       )
       conn.execute(
+          "DELETE FROM manifest_task_refs WHERE job_id = ? AND task_id IN ("
+          "  SELECT id FROM tasks WHERE job_id = ? AND status IN ('verified', 'skipped') AND id <= ?"
+          ")",
+          (job_id, job_id, cutoff_id),
+      )
+      conn.execute(
           "DELETE FROM tasks WHERE job_id = ? AND status IN ('verified', 'skipped') AND id <= ?",
           (job_id, cutoff_id),
       )
@@ -1185,13 +1248,30 @@ class StateDB:
     return [dict(r) for r in rows]
 
   def get_pending_manifests_batch(
-      self, job_id: str, limit: int = 128, after_id: int = 0
+      self,
+      job_id: str,
+      limit: int = 128,
+      after_id: int = 0,
+      max_group_ext: int = 32,
   ) -> List[Dict[str, Any]]:
-    rows = self._conn().execute(
+    conn = self._conn()
+    rows = conn.execute(
         "SELECT * FROM manifests WHERE job_id=? AND status='pending' AND id > ? ORDER BY id LIMIT ?",
         (job_id, after_id, limit),
     ).fetchall()
-    return [dict(r) for r in rows]
+    result = [dict(r) for r in rows]
+    if len(result) == limit and max_group_ext > 0:
+      tail_key = manifest_dir_key(result[-1]["url"])
+      tail_id = int(result[-1]["id"])
+      ext_rows = conn.execute(
+          "SELECT * FROM manifests WHERE job_id=? AND status='pending' AND id > ? ORDER BY id LIMIT ?",
+          (job_id, tail_id, max_group_ext),
+      ).fetchall()
+      for er in ext_rows:
+        if manifest_dir_key(er["url"]) != tail_key:
+          break
+        result.append(dict(er))
+    return result
 
   def count_pending_manifests(self, job_id: str) -> int:
     row = self._conn().execute(
@@ -1338,8 +1418,28 @@ class StateDB:
       if not rows:
         break
       last_id = int(rows[-1]["task_id"])
-      for r in rows:
-        yield dict(r)
+      page_dicts = [dict(r) for r in rows]
+      tids = [int(d["task_id"]) for d in page_dicts]
+      shared_by_tid: Dict[int, List[str]] = {}
+      for i in range(0, len(tids), 900):
+        chunk = tids[i : i + 900]
+        ph = ",".join("?" for _ in chunk)
+        sec_rows = conn.execute(
+            f"""
+            SELECT r.task_id, m.url
+            FROM manifest_task_refs r
+            JOIN manifests m ON r.manifest_id = m.id
+            WHERE r.task_id IN ({ph})
+            ORDER BY r.task_id, m.id
+            """,
+            chunk,
+        ).fetchall()
+        for sr in sec_rows:
+          shared_by_tid.setdefault(int(sr["task_id"]), []).append(sr["url"])
+      for d in page_dicts:
+        sec_urls = shared_by_tid.get(int(d["task_id"]), [])
+        d["shared_manifest_urls"] = ";".join(sec_urls)
+        yield d
 
   def mark_manifests_parsed_batch(
       self,
@@ -1347,72 +1447,143 @@ class StateDB:
       results: List[Tuple[int, List[Tuple[str, str]], Optional[List[str]]]],
       max_retries: int,
   ) -> List[Tuple[int, str, str, int]]:
-    """Persist a wave of parsed manifests and return newly queued (id, url, gcs_object_path, manifest_id)."""
+    """Persist a wave of parsed manifests with cross-MPD deduplication and shared refs."""
     if not results:
       return []
     now = time.time()
-    manifest_updates: List[Tuple[Any, ...]] = []
-    manifest_ids: List[int] = []
-    total_inserted = 0
+
+    # Sort by manifest_id so shared-segment ownership is deterministic across parallel fetches.
+    ordered_results = sorted(results, key=lambda item: int(item[0]))
+
+    # Deduplicate within each manifest and across the entire wave in memory so
+    # shared segments across variant MPDs (_sd/_hd/_dlb) insert into tasks once.
+    per_manifest_pairs: Dict[int, List[Tuple[str, str]]] = {}
+    wave_primary: Dict[str, Tuple[int, str]] = {}
+    batch_mids = set()
+    for manifest_id, task_pairs, _warnings in ordered_results:
+      batch_mids.add(manifest_id)
+      seen_local = set()
+      unique_pairs: List[Tuple[str, str]] = []
+      for url, gcs_path in task_pairs:
+        if url in seen_local:
+          continue
+        seen_local.add(url)
+        unique_pairs.append((url, gcs_path))
+        if url not in wave_primary:
+          wave_primary[url] = (manifest_id, gcs_path)
+      per_manifest_pairs[manifest_id] = unique_pairs
 
     with self.transaction() as conn:
-      for manifest_id, task_pairs, warnings in results:
-        manifest_ids.append(manifest_id)
-        m_before = conn.total_changes
-        if task_pairs:
-          conn.executemany(
-              """
-              INSERT OR IGNORE INTO tasks (
-                job_id, manifest_id, url, gcs_object_path,
-                status, attempts, max_retries, updated_at
-              ) VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)
-              """,
-              [
-                  (job_id, manifest_id, url, gcs_path, max_retries, now)
-                  for url, gcs_path in task_pairs
-              ],
+      if wave_primary:
+        conn.executemany(
+            """
+            INSERT OR IGNORE INTO tasks (
+              job_id, manifest_id, url, gcs_object_path,
+              status, attempts, max_retries, updated_at
+            ) VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)
+            """,
+            [
+                (job_id, owner_mid, url, gcs_path, max_retries, now)
+                for url, (owner_mid, gcs_path) in wave_primary.items()
+            ],
+        )
+
+      url_to_task: Dict[str, Tuple[int, int, str, str]] = {}
+      all_wave_urls = list(wave_primary.keys())
+      for i in range(0, len(all_wave_urls), 900):
+        chunk = all_wave_urls[i : i + 900]
+        ph = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"SELECT id, url, gcs_object_path, manifest_id, status FROM tasks"
+            f" WHERE job_id=? AND url IN ({ph})",
+            [job_id, *chunk],
+        ).fetchall()
+        for r in rows:
+          url_to_task[r["url"]] = (
+              int(r["id"]),
+              int(r["manifest_id"]),
+              r["status"],
+              r["gcs_object_path"],
           )
-        m_inserted = conn.total_changes - m_before
-        total_inserted += m_inserted
+
+      queued: List[Tuple[int, str, str, int]] = []
+      mtr_rows: List[Tuple[str, int, int]] = []
+      manifest_updates: List[Tuple[Any, ...]] = []
+      total_inserted = 0
+      total_deduped = 0
+
+      for manifest_id, _task_pairs, warnings in ordered_results:
+        unique_pairs = per_manifest_pairs[manifest_id]
+        deduped_cnt = 0
+        init_ver = 0
+        init_skip = 0
+        init_fail = 0
+        for url, _gcs_path in unique_pairs:
+          t_info = url_to_task.get(url)
+          if t_info is None:
+            continue
+          tid, owner_mid, status, gcs_path = t_info
+          if owner_mid == manifest_id:
+            if owner_mid in batch_mids:
+              total_inserted += 1
+            if status == "pending":
+              queued.append((tid, url, gcs_path, manifest_id))
+          else:
+            deduped_cnt += 1
+            if status == "verified":
+              init_ver += 1
+            elif status == "skipped":
+              init_skip += 1
+            else:
+              mtr_rows.append((job_id, tid, manifest_id))
+              if status == "failed":
+                init_fail += 1
+
+        total_deduped += deduped_cnt
         manifest_updates.append((
-            len(task_pairs),
-            m_inserted,
+            len(unique_pairs),
+            len(unique_pairs),
+            deduped_cnt,
+            init_ver,
+            init_skip,
+            init_fail,
             "\n".join(warnings) if warnings else None,
             now,
             manifest_id,
         ))
 
+      if mtr_rows:
+        conn.executemany(
+            "INSERT OR IGNORE INTO manifest_task_refs(job_id, task_id, manifest_id)"
+            " VALUES (?, ?, ?)",
+            mtr_rows,
+        )
+
       conn.executemany(
-          "UPDATE manifests SET status='parsed', segment_count=?,"
-          " expected_files=?, warnings=?, error=NULL, updated_at=? WHERE id=?",
+          """
+          UPDATE manifests SET
+            status='parsed',
+            segment_count=?,
+            expected_files=?,
+            deduped_files=?,
+            verified_files=verified_files + ?,
+            skipped_files=skipped_files + ?,
+            failed_files=failed_files + ?,
+            warnings=?,
+            error=NULL,
+            updated_at=?
+          WHERE id=?
+          """,
           manifest_updates,
       )
       conn.execute(
           "UPDATE jobs SET parsed_manifests = parsed_manifests + ?,"
-          " total_files = total_files + ?, updated_at = ? WHERE id = ?",
-          (len(results), total_inserted, now, job_id),
+          " total_files = total_files + ?, deduped_files = deduped_files + ?,"
+          " updated_at = ? WHERE id = ?",
+          (len(results), total_inserted, total_deduped, now, job_id),
       )
 
-      queued: List[Tuple[int, str, str, int]] = []
-      for i in range(0, len(manifest_ids), 900):
-        chunk = manifest_ids[i : i + 900]
-        ph = ",".join("?" for _ in chunk)
-        rows = conn.execute(
-            f"""
-            SELECT id, url, gcs_object_path, manifest_id
-            FROM tasks
-            WHERE job_id=? AND manifest_id IN ({ph}) AND status='pending'
-            ORDER BY id
-            """,
-            [job_id, *chunk],
-        ).fetchall()
-        for r in rows:
-          queued.append((
-              int(r["id"]),
-              r["url"],
-              r["gcs_object_path"],
-              int(r["manifest_id"]),
-          ))
+      queued.sort(key=lambda item: item[0])
       return queued
 
   def mark_manifests_failed_batch(
@@ -1440,10 +1611,17 @@ class StateDB:
       warnings: Optional[List[str]] = None,
   ) -> int:
     now = time.time()
-    task_list = list(tasks)
+    seen_local = set()
+    unique_list: List[Tuple[str, str]] = []
+    for url, gcs_path in tasks:
+      if url in seen_local:
+        continue
+      seen_local.add(url)
+      unique_list.append((url, gcs_path))
+
     with self.transaction() as conn:
       before_changes = conn.total_changes
-      if task_list:
+      if unique_list:
         conn.executemany(
             """
             INSERT OR IGNORE INTO tasks (
@@ -1453,23 +1631,74 @@ class StateDB:
             """,
             [
                 (job_id, manifest_id, url, gcs_path, max_retries, now)
-                for url, gcs_path in task_list
+                for url, gcs_path in unique_list
             ],
         )
       inserted_files = conn.total_changes - before_changes
+      deduped_cnt = 0
+      init_ver = 0
+      init_skip = 0
+      init_fail = 0
+      if inserted_files < len(unique_list):
+        mtr_rows: List[Tuple[str, int, int]] = []
+        all_urls = [u for u, _ in unique_list]
+        for i in range(0, len(all_urls), 900):
+          chunk = all_urls[i : i + 900]
+          ph = ",".join("?" for _ in chunk)
+          rows = conn.execute(
+              f"SELECT id, manifest_id, status FROM tasks WHERE job_id=? AND url IN ({ph})",
+              [job_id, *chunk],
+          ).fetchall()
+          for r in rows:
+            owner_mid = int(r["manifest_id"])
+            if owner_mid != manifest_id:
+              deduped_cnt += 1
+              st = r["status"]
+              if st == "verified":
+                init_ver += 1
+              elif st == "skipped":
+                init_skip += 1
+              else:
+                mtr_rows.append((job_id, int(r["id"]), manifest_id))
+                if st == "failed":
+                  init_fail += 1
+        if mtr_rows:
+          conn.executemany(
+              "INSERT OR IGNORE INTO manifest_task_refs(job_id, task_id, manifest_id)"
+              " VALUES (?, ?, ?)",
+              mtr_rows,
+          )
+
       m_row = conn.execute(
           "SELECT status FROM manifests WHERE id=?", (manifest_id,)
       ).fetchone()
       was_parsed = bool(m_row and m_row["status"] == "parsed")
       conn.execute(
-          "UPDATE manifests SET status='parsed', segment_count=?,"
-          " expected_files = CASE WHEN ? THEN expected_files + ? ELSE ? END,"
-          " warnings=?, error=NULL, updated_at=? WHERE id=?",
+          """
+          UPDATE manifests SET
+            status='parsed',
+            segment_count=?,
+            expected_files = CASE WHEN ? THEN expected_files + ? ELSE ? END,
+            deduped_files = CASE WHEN ? THEN deduped_files + ? ELSE ? END,
+            verified_files = verified_files + ?,
+            skipped_files = skipped_files + ?,
+            failed_files = failed_files + ?,
+            warnings=?,
+            error=NULL,
+            updated_at=?
+          WHERE id=?
+          """,
           (
-              len(task_list),
+              len(unique_list),
               1 if was_parsed else 0,
-              inserted_files,
-              inserted_files,
+              inserted_files + deduped_cnt,
+              inserted_files + deduped_cnt,
+              1 if was_parsed else 0,
+              deduped_cnt,
+              deduped_cnt,
+              init_ver,
+              init_skip,
+              init_fail,
               "\n".join(warnings) if warnings else None,
               now,
               manifest_id,
@@ -1477,10 +1706,11 @@ class StateDB:
       )
       conn.execute(
           "UPDATE jobs SET parsed_manifests = parsed_manifests + ?,"
-          " total_files = total_files + ?, updated_at = ? WHERE id = ?",
-          (0 if was_parsed else 1, inserted_files, now, job_id),
+          " total_files = total_files + ?, deduped_files = deduped_files + ?,"
+          " updated_at = ? WHERE id = ?",
+          (0 if was_parsed else 1, inserted_files, deduped_cnt, now, job_id),
       )
-    return len(task_list)
+    return len(unique_list)
 
   def mark_manifest_failed(
       self, manifest_id: int, error: str, job_id: Optional[str] = None
@@ -1553,8 +1783,13 @@ class StateDB:
     where = ["t.job_id = ?"]
     params: List[Any] = [job_id]
     if manifest_id is not None:
-      where.append("t.manifest_id = ?")
-      params.append(manifest_id)
+      where.append(
+          "(t.manifest_id = ? OR EXISTS ("
+          "  SELECT 1 FROM manifest_task_refs r"
+          "  WHERE r.task_id = t.id AND r.manifest_id = ?"
+          "))"
+      )
+      params.extend([manifest_id, manifest_id])
     if status == "incomplete":
       where.append("t.status NOT IN ('verified', 'skipped')")
     elif status and status != "all":

@@ -422,7 +422,9 @@
     $("cntPending").textContent = pending.toLocaleString();
 
     const pct = fmtPct(verified, total);
-    $("detailProgressText").textContent = `${verified.toLocaleString()} / ${total.toLocaleString()} files verified (${pct}%)`;
+    const deduped = Number(job.deduped_files || 0);
+    const dedupNote = deduped > 0 ? ` • ${deduped.toLocaleString()} shared deduped` : "";
+    $("detailProgressText").textContent = `${verified.toLocaleString()} / ${total.toLocaleString()} files verified (${pct}%)${dedupNote}`;
     $("detailSpeedText").textContent = `DL ${fmtSpeed(live.download_bps)} • UL ${fmtSpeed(live.upload_bps)} • ${live.active_downloads} DL / ${live.active_uploads} UL active`;
 
     const manifestsTotal = Number(data.manifests_total ?? job.total_manifests ?? 0);
@@ -443,11 +445,12 @@
     const res = await apiJson(`/api/jobs/${state.selectedJobId}/manifests?${params}`);
     const tbody = $("manifestsTbody");
     if (!res.manifests.length) {
-      tbody.innerHTML = `<tr><td colspan="7" class="empty-state">No manifests match the current filter.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="8" class="empty-state">No manifests match the current filter.</td></tr>`;
     } else {
       tbody.innerHTML = res.manifests
         .map((m) => {
           const exp = Number(m.expected_files || 0);
+          const shared = Number(m.deduped_files || 0);
           const done = Number(m.done_files ?? ((m.verified_files || 0) + (m.skipped_files || 0)));
           const fail = Number(m.failed_files || 0);
           const miss = Number(m.missing_files ?? Math.max(0, exp - done - fail));
@@ -457,6 +460,7 @@
               <td class="mono-cell">${escapeHtml(m.url)}</td>
               <td>${statusBadge(m.status)}</td>
               <td>${exp.toLocaleString()}</td>
+              <td>${shared.toLocaleString()}</td>
               <td>${done.toLocaleString()}</td>
               <td class="${fail > 0 ? "err-cell" : ""}">${fail.toLocaleString()}</td>
               <td class="${miss > 0 ? "err-cell" : ""}">${miss.toLocaleString()}</td>

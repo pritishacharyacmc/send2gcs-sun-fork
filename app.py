@@ -534,6 +534,7 @@ def create_app(
           "status",
           "segment_count",
           "expected_files",
+          "deduped_files",
           "verified_files",
           "skipped_files",
           "failed_files",
@@ -551,6 +552,7 @@ def create_app(
             m["status"],
             m["segment_count"],
             m.get("expected_files", 0),
+            m.get("deduped_files", 0),
             m.get("verified_files", 0),
             m.get("skipped_files", 0),
             m.get("failed_files", 0),
@@ -588,6 +590,7 @@ def create_app(
           "status",
           "attempts",
           "last_error",
+          "shared_manifest_urls",
       ])
       yield buf.getvalue()
       buf.seek(0)
@@ -602,6 +605,7 @@ def create_app(
             row.get("status") or "",
             row.get("attempts") or 0,
             row.get("last_error") or "",
+            row.get("shared_manifest_urls") or "",
         ])
         yield buf.getvalue()
         buf.seek(0)
