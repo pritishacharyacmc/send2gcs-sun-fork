@@ -33,14 +33,14 @@ Runs on **port `7879`** by default.
 ## One-Command Install (Debian / Ubuntu / gLinux / GCP VM)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/egunda/send2gcs/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/pritishacharyacmc/send2gcs-sun-fork/main/install.sh | bash
 ```
 
 Or from a cloned repository:
 
 ```bash
-git clone https://github.com/egunda/send2gcs.git
-cd send2gcs
+git clone https://github.com/pritishacharyacmc/send2gcs-sun-fork.git
+cd send2gcs-sun-fork
 chmod +x install.sh
 ./install.sh
 ```
@@ -61,10 +61,18 @@ Additional flags: `--no-systemd`, `--no-sysctl`, `--skip-apt`, `--skip-tests`.
 
 1. Attach a Service Account to the VM with `roles/storage.objectAdmin` (or `storage.objects.create` + `storage.objects.get`) on the target GCS bucket and `storage-rw` / `cloud-platform` OAuth scope.
 2. Co-locate the VM in the **same GCP region** as the destination GCS bucket for lowest upload RTT.
-3. Access the UI securely over an IAP SSH tunnel without exposing port `7879` publicly:
-   ```bash
-   gcloud compute ssh <VM_NAME> --zone=<ZONE> -- -L 7879:localhost:7879
-   ```
+3. Access the UI securely over IAP without exposing port `7879` publicly:
+   - Using **IAP TCP forwarding** (no SSH required):
+     ```bash
+     gcloud compute start-iap-tunnel <VM_NAME> 7879 \
+       --local-host-port=localhost:7879 \
+       --zone=<ZONE> \
+       --project=<PROJECT_ID>
+     ```
+   - Or using an **IAP SSH tunnel**:
+     ```bash
+     gcloud compute ssh <VM_NAME> --zone=<ZONE> --project=<PROJECT_ID> -- -L 7879:localhost:7879
+     ```
    Then open `http://localhost:7879` and sign in (default `admin` / `password` — change immediately via **Change Password** in the top bar).
 
 ### Minimum & Maximum Instance Size
@@ -77,6 +85,39 @@ Additional flags: `--no-systemd`, `--no-sysctl`, `--skip-apt`, `--skip-tests`.
 
 > **Why not scale above 16–32 vCPUs on a single VM?**
 > The application enforces hard caps of `worker_processes = 16` and `512` download / `512` upload streams per VM, uses a single SQLite writer thread, and will typically hit upstream CDN/origin rate limits before saturating larger machines. Above **50,000 MPDs**, scale **horizontally** across multiple VMs using disjoint CSV batches.
+
+---
+
+## Cross-MPD Segment Deduplication
+
+Multi-variant titles (for example, `_sd.mpd`, `_hd.mpd`, and `_dlb.mpd` under the same parent directory) often share common audio and lower-bitrate video segments. `send2gcs` automatically avoids redundant downloads and uploads:
+
+1. **Title-directory grouping & wave co-location:** At job creation (`create_job()`), input MPD URLs are grouped contiguously by parent directory (`manifest_dir_key()`). Wave fetching (`get_pending_manifests_batch()`) extends wave boundaries by up to `32` consecutive rows when needed so variants of the same title stay in the same parsing wave.
+2. **In-memory wave deduplication:** Before inserting tasks into SQLite, `mark_manifests_parsed_batch()` sorts wave results deterministically by `manifest_id`, inserts each unique segment URL into `tasks` **only once**, and records secondary references in `manifest_task_refs` (only for segments shared across 2+ MPDs, so disjoint jobs store zero extra rows).
+3. **Accurate shared-segment reconciliation:** Each MPD row shows `Expected`, `Shared` (`deduped_files`), `Done`, `Failed`, and `Missing` counts. Status transitions (`verified`, `skipped`, `failed`) fan out to every referencing MPD without double-counting job-level totals. If a shared segment fails:
+   - Every referencing MPD (e.g., both `_sd.mpd` and `_hd.mpd`) is marked `Incomplete`/`Failed`.
+   - Clicking **Inspect Tasks** on any referencing MPD shows the shared failed segment.
+   - `missing-segments.csv` lists all secondary referencing MPDs in the `shared_manifest_urls` column.
+4. **Requirements & horizontal scaling rule:**
+   - Variants of a title must target the **same destination GCS bucket and `gcs_prefix`** so they map to the same GCS object paths.
+   - Run all variants of a title in the **same job** (or sequentially with **Skip Existing** enabled).
+   - When splitting catalogs above 50,000 MPDs across multiple VMs, **partition CSVs by title/parent directory** so variants of the same title always land on the same VM.
+
+---
+
+## Strict Completion Gate & Missing-File Tracking
+
+Jobs are protected by a strict completion invariant and full segment-to-MPD auditability:
+
+- **Strict completion gate:** A job is marked `Completed` **only** when `verified + skipped == total_files`, `failed_files == 0`, all manifests are parsed, zero worker crashes occurred, and zero DB writer errors occurred. Otherwise, the job finishes as `Completed with Errors` with the exact discrepancy count, and UI progress stays below `100.0%` until every file is accounted for.
+- **UI tracking:**
+  - **Manifests tab:** Filter by `All`, `Incomplete`, `Failed`, or `Complete` to inspect per-MPD `Expected`, `Shared`, `Done`, `Failed`, and `Missing` counts. Click **Inspect Tasks** on any incomplete MPD to drill directly into its missing or failed segments (including shared segments).
+  - **File Tasks tab:** Filter by `Incomplete` (any task not `verified`/`skipped`, including stuck intermediate states) or `Failed`, and search by segment URL, parent MPD, GCS path, or error text.
+- **Streamed CSV exports:**
+  - **Per-MPD Reconciliation:** `GET /api/jobs/{job_id}/report/manifests.csv` (supports `?only_incomplete=true`; includes `deduped_files`).
+  - **Missing/Incomplete Segments:** `GET /api/jobs/{job_id}/report/missing-segments.csv` (includes `manifest_id`, `manifest_url`, `segment_url`, `gcs_object_path`, `status`, `attempts`, `last_error`, and `shared_manifest_urls`).
+- **Retention guarantee:** Live pruning and **Compact DB** only delete `verified` and `skipped` rows (plus their secondary `manifest_task_refs` entries). Failed, pending, and stuck intermediate tasks are **never pruned** and stay available for inspection, export, and retry.
+- **Note on manifest-level failures:** If an entire `.mpd` fails to fetch or parse (e.g., HTTP 404/500), its segments cannot be listed in `missing-segments.csv`; the failed `.mpd` URL and fetch/parse error appear under **Manifests → Failed** and in **Export MPD CSV**, and still block the job from reporting `Completed`.
 
 ---
 
