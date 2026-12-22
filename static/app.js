@@ -63,6 +63,18 @@
     return Math.min(99.9, (d / t) * 100).toFixed(1);
   }
 
+  function fmtDuration(sec) {
+    const s = Math.max(0, Math.floor(Number(sec || 0)));
+    if (s < 60) return `${s}s`;
+    if (s < 3600) {
+      const m = Math.floor(s / 60);
+      return `${m}m ${s % 60}s`;
+    }
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    return `${h}h ${m}m`;
+  }
+
   function statusBadge(status) {
     const map = {
       completed: ["badge-green", "Completed"],
@@ -342,6 +354,11 @@
           const liveStr = j.live && j.live.running
             ? `DL ${fmtSpeed(j.live.download_bps)} &bull; UL ${fmtSpeed(j.live.upload_bps)}`
             : `gs://${escapeHtml(j.bucket_name)}${j.gcs_prefix ? "/" + escapeHtml(j.gcs_prefix) : ""}`;
+          const bUl = Number(j.bytes_uploaded || 0);
+          const bDl = Number(j.bytes_downloaded || 0);
+          const volStr = bUl > 0
+            ? `${fmtBytes(bUl)} verified`
+            : (bDl > 0 ? `${fmtBytes(bDl)} DL` : "0 B");
           return `
             <div class="job-item ${isSel ? "selected" : ""}" data-job-id="${j.id}">
               <div class="job-item-top">
@@ -351,6 +368,7 @@
               <div class="job-item-meta">
                 <span>${j.parsed_manifests}/${j.total_manifests} MPDs</span>
                 <span>${done}/${total} files</span>
+                <span>${volStr}</span>
                 <span>${liveStr}</span>
               </div>
               <div class="progress-track">
@@ -400,6 +418,29 @@
 
     // Action buttons
     $("detailActions").innerHTML = buildJobActionButtons(job);
+
+    // Per-job transfer summary strip
+    const bDl = Number(job.bytes_downloaded || 0);
+    const bUl = Number(job.bytes_uploaded || 0);
+    const dlCnt = Number(job.downloaded_files || 0);
+    const verCnt = Number(job.verified_files || 0);
+    const skipCnt = Number(job.skipped_files || 0);
+    const dedupCnt = Number(job.deduped_files || 0);
+    const createdAt = Number(job.created_at || 0);
+    const endAt = job.finished_at
+      ? Number(job.finished_at)
+      : (live && live.running ? Date.now() / 1000 : Number(job.updated_at || createdAt));
+    const durSec = createdAt > 0 ? Math.max(0, endAt - createdAt) : 0;
+    const avgBps = durSec > 0 && bUl > 0 ? bUl / durSec : 0;
+
+    $("detailBytesDl").textContent = fmtBytes(bDl);
+    $("detailDlFilesSub").textContent = `${dlCnt.toLocaleString()} downloaded`;
+    $("detailBytesUl").textContent = fmtBytes(bUl);
+    $("detailUlFilesSub").textContent = `${verCnt.toLocaleString()} verified in GCS`;
+    $("detailDuration").textContent = fmtDuration(durSec);
+    $("detailAvgSpeedSub").textContent = avgBps > 0 ? `Avg ${fmtSpeed(avgBps)}` : "Avg —";
+    $("detailSkippedDedup").textContent = (skipCnt + dedupCnt).toLocaleString();
+    $("detailSkippedDedupSub").textContent = `${skipCnt.toLocaleString()} skipped • ${dedupCnt.toLocaleString()} shared`;
 
     // Progress bars
     const total = job.total_files || 0;
@@ -1013,6 +1054,10 @@
       state.taskOffset = 0;
       state.manifestOffset = 0;
       poll();
+    });
+
+    $("exportJobsCsvBtn").addEventListener("click", () => {
+      window.location.href = "/api/jobs/report.csv";
     });
 
     $("compactDbBtn").addEventListener("click", async () => {

@@ -1235,3 +1235,112 @@ def test_cross_mpd_shared_segment_failure_reconciliation_and_retry(tmp_path):
     TransferEngine.POST_JOB_PRUNE_THRESHOLD = orig_threshold
     server.shutdown()
     server.server_close()
+
+
+# ------------------------------------------------------------------
+# 12. Per-Job Data Transfer Stats & Jobs Summary CSV Report
+# ------------------------------------------------------------------
+def test_per_job_transfer_stats_and_jobs_csv_report(tmp_path):
+  j1_files = {
+      "/j1/a.m4s": b"A" * 1200,
+      "/j1/b.m4s": b"B" * 800,
+  }
+  j2_files = {
+      "/j2/c.m4s": b"C" * 3500,
+  }
+  b1_expected = sum(len(v) for v in j1_files.values())
+  b2_expected = sum(len(v) for v in j2_files.values())
+
+  server, port = _start_fixture_server({**j1_files, **j2_files})
+  fake_gcs = ListableFakeGCSClient()
+  app = create_app(
+      db_path=str(tmp_path / "per_job_stats.db"),
+      staging_dir=str(tmp_path / "staging"),
+      storage_client_factory=lambda _mode, _pool: fake_gcs,
+  )
+
+  try:
+    with TestClient(app) as client:
+      # Must require authentication
+      assert client.get("/api/jobs/report.csv").status_code == 401
+      assert client.post(
+          "/api/login", json={"username": "admin", "password": "password"}
+      ).status_code == 200
+
+      r1 = client.post(
+          "/api/jobs",
+          data={
+              "bucket_name": "stats-bkt",
+              "gcs_prefix": "p1",
+              "name": "Job One",
+              "urls_text": "\n".join(f"http://127.0.0.1:{port}{p}" for p in j1_files),
+              "bypass_parsing": "true",
+              "download_workers": "2",
+              "upload_workers": "2",
+              "skip_existing": "false",
+          },
+      )
+      assert r1.status_code == 200
+      jid1 = r1.json()["job_id"]
+
+      r2 = client.post(
+          "/api/jobs",
+          data={
+              "bucket_name": "stats-bkt",
+              "gcs_prefix": "p2",
+              "name": "Job Two",
+              "urls_text": "\n".join(f"http://127.0.0.1:{port}{p}" for p in j2_files),
+              "bypass_parsing": "true",
+              "download_workers": "2",
+              "upload_workers": "2",
+              "skip_existing": "false",
+          },
+      )
+      assert r2.status_code == 200
+      jid2 = r2.json()["job_id"]
+
+      deadline = time.time() + 15.0
+      done_jobs = {}
+      while time.time() < deadline and len(done_jobs) < 2:
+        for jid in (jid1, jid2):
+          if jid in done_jobs:
+            continue
+          j = client.get(f"/api/jobs/{jid}").json()["job"]
+          if j["status"] in ("completed", "completed_with_errors", "failed"):
+            done_jobs[jid] = j
+        if len(done_jobs) < 2:
+          time.sleep(0.1)
+
+      assert len(done_jobs) == 2
+      assert done_jobs[jid1]["status"] == "completed"
+      assert done_jobs[jid1]["bytes_downloaded"] == b1_expected
+      assert done_jobs[jid1]["bytes_uploaded"] == b1_expected
+      assert done_jobs[jid1]["verified_files"] == 2
+
+      assert done_jobs[jid2]["status"] == "completed"
+      assert done_jobs[jid2]["bytes_downloaded"] == b2_expected
+      assert done_jobs[jid2]["bytes_uploaded"] == b2_expected
+      assert done_jobs[jid2]["verified_files"] == 1
+
+      csv_resp = client.get("/api/jobs/report.csv")
+      assert csv_resp.status_code == 200
+      assert "text/csv" in csv_resp.headers.get("content-type", "")
+      rows = {
+          row["job_id"]: row
+          for row in csv.DictReader(io.StringIO(csv_resp.text))
+      }
+      assert jid1 in rows and jid2 in rows
+      assert int(rows[jid1]["bytes_downloaded"]) == b1_expected
+      assert int(rows[jid1]["bytes_uploaded"]) == b1_expected
+      assert int(rows[jid1]["verified_files"]) == 2
+      assert float(rows[jid1]["duration_sec"]) >= 0.0
+      assert float(rows[jid1]["avg_upload_mbps"]) >= 0.0
+
+      assert int(rows[jid2]["bytes_downloaded"]) == b2_expected
+      assert int(rows[jid2]["bytes_uploaded"]) == b2_expected
+      assert int(rows[jid2]["verified_files"]) == 1
+      assert float(rows[jid2]["duration_sec"]) >= 0.0
+      assert float(rows[jid2]["avg_upload_mbps"]) >= 0.0
+  finally:
+    server.shutdown()
+    server.server_close()

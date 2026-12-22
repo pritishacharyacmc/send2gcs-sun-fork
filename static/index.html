@@ -256,6 +256,7 @@
               <p class="card-subtitle">Persisted in SQLite — pause, resume, stop, edit &amp; re-run, clone, or delete any job</p>
             </div>
             <div class="detail-actions">
+              <button type="button" id="exportJobsCsvBtn" class="btn btn-outlined btn-xs" title="Export per-job data transfer summary as CSV">Export Jobs CSV</button>
               <button type="button" id="compactDbBtn" class="btn btn-outlined btn-xs" title="Prune completed task rows from finished jobs and reclaim SQLite space">Compact DB</button>
               <span class="badge badge-neutral" id="jobCountBadge">0 jobs</span>
             </div>
@@ -289,6 +290,30 @@
           <div id="detailEmpty" class="empty-state">Select a transfer job to view real-time metrics and task status.</div>
 
           <div id="detailContent" class="hidden">
+            <!-- Per-Job Transfer Summary -->
+            <div class="job-transfer-grid">
+              <div class="job-stat-box">
+                <div class="job-stat-label">Downloaded</div>
+                <div class="job-stat-value text-blue" id="detailBytesDl">0 B</div>
+                <div class="job-stat-sub" id="detailDlFilesSub">0 downloaded</div>
+              </div>
+              <div class="job-stat-box">
+                <div class="job-stat-label">Uploaded (GCS)</div>
+                <div class="job-stat-value text-green" id="detailBytesUl">0 B</div>
+                <div class="job-stat-sub" id="detailUlFilesSub">0 verified in GCS</div>
+              </div>
+              <div class="job-stat-box">
+                <div class="job-stat-label">Duration</div>
+                <div class="job-stat-value" id="detailDuration">0s</div>
+                <div class="job-stat-sub" id="detailAvgSpeedSub">Avg —</div>
+              </div>
+              <div class="job-stat-box">
+                <div class="job-stat-label">Skipped / Shared</div>
+                <div class="job-stat-value" id="detailSkippedDedup">0</div>
+                <div class="job-stat-sub" id="detailSkippedDedupSub">0 skipped &bull; 0 shared</div>
+              </div>
+            </div>
+
             <!-- Progress Overview -->
             <div class="progress-block">
               <div class="progress-stats-row">

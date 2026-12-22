@@ -6,7 +6,9 @@ import csv
 import io
 import logging
 import os
+import time
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
 import uvicorn
@@ -454,6 +456,98 @@ def create_app(
     for j in jobs:
       j["live"] = engine.get_live_stats(j["id"])
     return {"jobs": jobs, "total": len(jobs)}
+
+  @app.get("/api/jobs/report.csv")
+  def export_jobs_report_csv() -> StreamingResponse:
+    jobs = db.list_jobs(limit=2000)
+
+    def _fmt_utc(ts: Any) -> str:
+      if not ts:
+        return ""
+      return datetime.fromtimestamp(float(ts), tz=timezone.utc).strftime(
+          "%Y-%m-%dT%H:%M:%SZ"
+      )
+
+    def _generate():
+      buf = io.StringIO()
+      writer = csv.writer(buf)
+      writer.writerow([
+          "job_id",
+          "name",
+          "status",
+          "bucket_name",
+          "gcs_prefix",
+          "total_manifests",
+          "parsed_manifests",
+          "failed_manifests",
+          "total_files",
+          "verified_files",
+          "skipped_files",
+          "failed_files",
+          "deduped_files",
+          "bytes_downloaded",
+          "bytes_uploaded",
+          "downloaded_mb",
+          "uploaded_mb",
+          "created_at_utc",
+          "finished_at_utc",
+          "duration_sec",
+          "avg_upload_mbps",
+      ])
+      yield buf.getvalue()
+      buf.seek(0)
+      buf.truncate(0)
+      now = time.time()
+      for j in jobs:
+        created_at = float(j.get("created_at") or 0.0)
+        finished_at = j.get("finished_at")
+        updated_at = float(j.get("updated_at") or created_at)
+        live = engine.get_live_stats(j["id"])
+        if finished_at:
+          dur = max(0.0, float(finished_at) - created_at)
+        elif live.get("running"):
+          dur = max(0.0, now - created_at)
+        else:
+          dur = max(0.0, updated_at - created_at)
+        b_dl = int(j.get("bytes_downloaded") or 0)
+        b_ul = int(j.get("bytes_uploaded") or 0)
+        dl_mb = round(b_dl / (1024 * 1024), 2)
+        ul_mb = round(b_ul / (1024 * 1024), 2)
+        avg_ul_mbps = round(ul_mb / dur, 2) if (dur > 0 and b_ul > 0) else 0.0
+        writer.writerow([
+            j["id"],
+            j.get("name") or "",
+            j.get("status") or "",
+            j.get("bucket_name") or "",
+            j.get("gcs_prefix") or "",
+            int(j.get("total_manifests") or 0),
+            int(j.get("parsed_manifests") or 0),
+            int(j.get("failed_manifests") or 0),
+            int(j.get("total_files") or 0),
+            int(j.get("verified_files") or 0),
+            int(j.get("skipped_files") or 0),
+            int(j.get("failed_files") or 0),
+            int(j.get("deduped_files") or 0),
+            b_dl,
+            b_ul,
+            dl_mb,
+            ul_mb,
+            _fmt_utc(created_at),
+            _fmt_utc(finished_at),
+            round(dur, 2),
+            avg_ul_mbps,
+        ])
+        yield buf.getvalue()
+        buf.seek(0)
+        buf.truncate(0)
+
+    return StreamingResponse(
+        _generate(),
+        media_type="text/csv",
+        headers={
+            "Content-Disposition": 'attachment; filename="send2gcs_jobs_report.csv"'
+        },
+    )
 
   @app.get("/api/jobs/{job_id}")
   def get_job(
