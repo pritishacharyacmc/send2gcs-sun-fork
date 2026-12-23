@@ -1344,3 +1344,131 @@ def test_per_job_transfer_stats_and_jobs_csv_report(tmp_path):
   finally:
     server.shutdown()
     server.server_close()
+
+
+# ------------------------------------------------------------------
+# 13. Fail-Fast HTTP 4xx, Transient 503 Retry & SQLite Index/Count Checks
+# ------------------------------------------------------------------
+def test_fail_fast_on_http_404_and_retry_transient_503(tmp_path):
+  counts: Dict[str, int] = {}
+  lock = threading.Lock()
+  good_data = b"GOOD_PAYLOAD_" + os.urandom(64)
+  flaky_data = b"FLAKY_RECOVERED_" + os.urandom(64)
+
+  class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+      with lock:
+        n = counts.get(self.path, 0) + 1
+        counts[self.path] = n
+      if self.path == "/missing-404.m4s":
+        self.send_response(404)
+        self.end_headers()
+        return
+      if self.path == "/flaky-503.m4s" and n == 1:
+        self.send_response(503)
+        self.end_headers()
+        return
+      data = good_data if self.path == "/good.m4s" else flaky_data
+      self.send_response(200)
+      self.send_header("Content-Length", str(len(data)))
+      self.end_headers()
+      self.wfile.write(data)
+
+    def log_message(self, format, *args):
+      pass
+
+  class ThreadedTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    allow_reuse_address = True
+
+  server = ThreadedTCPServer(("127.0.0.1", 0), Handler)
+  port = server.server_address[1]
+  t = threading.Thread(target=server.serve_forever, daemon=True)
+  t.start()
+
+  fake_gcs = ListableFakeGCSClient()
+  db_path = str(tmp_path / "failfast.db")
+  app = create_app(
+      db_path=db_path,
+      staging_dir=str(tmp_path / "staging"),
+      storage_client_factory=lambda _mode, _pool: fake_gcs,
+  )
+
+  try:
+    with TestClient(app) as client:
+      assert client.post(
+          "/api/login", json={"username": "admin", "password": "password"}
+      ).status_code == 200
+
+      urls = [
+          f"http://127.0.0.1:{port}/missing-404.m4s",
+          f"http://127.0.0.1:{port}/flaky-503.m4s",
+          f"http://127.0.0.1:{port}/good.m4s",
+      ]
+      t0 = time.monotonic()
+      r = client.post(
+          "/api/jobs",
+          data={
+              "bucket_name": "ff-bkt",
+              "urls_text": "\n".join(urls),
+              "bypass_parsing": "true",
+              "download_workers": "3",
+              "upload_workers": "3",
+              "max_retries": "5",
+              "skip_existing": "false",
+          },
+      )
+      assert r.status_code == 200
+      jid = r.json()["job_id"]
+
+      deadline = time.time() + 15.0
+      final_job = None
+      while time.time() < deadline:
+        final_job = client.get(f"/api/jobs/{jid}").json()["job"]
+        if final_job["status"] in ("completed", "completed_with_errors", "failed"):
+          break
+        time.sleep(0.1)
+      elapsed = time.monotonic() - t0
+
+      assert final_job is not None and final_job["status"] == "completed_with_errors"
+      assert final_job["verified_files"] == 2
+      assert final_job["failed_files"] == 1
+      # Should finish fast without burning 8+ seconds sleeping on 404 retries
+      assert elapsed < 5.0, f"Expected fast 404 failure, took {elapsed:.2f}s"
+
+      with lock:
+        assert counts["/missing-404.m4s"] == 1, counts
+        assert counts["/flaky-503.m4s"] == 2, counts
+        assert counts["/good.m4s"] == 1, counts
+
+      db = StateDB(db_path)
+      failed_rows, failed_total = db.list_tasks(jid, status="failed")
+      assert failed_total == 1
+      assert failed_rows[0]["attempts"] == 1
+      assert "permanent HTTP 404" in (failed_rows[0]["last_error"] or "")
+
+      inc_rows, inc_total = db.list_tasks(jid, status="incomplete")
+      assert inc_total == 1 and len(inc_rows) == 1
+
+      all_rows, all_total = db.list_tasks(jid, status="all")
+      assert all_total == 3 and len(all_rows) == 3
+
+      # Verify list_manifests ORDER BY uses the expression index without temp B-tree sort
+      plan_rows = db._conn().execute(
+          """
+          EXPLAIN QUERY PLAN
+          SELECT * FROM manifests WHERE job_id = ?
+          ORDER BY CASE
+            WHEN status = 'failed' OR failed_files > 0 THEN 0
+            WHEN status != 'parsed' OR (verified_files + skipped_files) < expected_files THEN 1
+            ELSE 2
+          END, id
+          LIMIT 50 OFFSET 0
+          """,
+          (jid,),
+      ).fetchall()
+      plan_text = " | ".join(str(r[3]) for r in plan_rows)
+      assert "idx_manifests_job_rank" in plan_text, plan_text
+      assert "USE TEMP B-TREE FOR ORDER BY" not in plan_text, plan_text
+  finally:
+    server.shutdown()
+    server.server_close()

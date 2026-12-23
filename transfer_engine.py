@@ -38,6 +38,16 @@ logger = logging.getLogger("dash_transfer")
 
 CHUNK_SIZE = 512 * 1024  # 512 KiB streaming read chunks
 
+NON_RETRYABLE_HTTP_STATUSES = frozenset({400, 401, 403, 404, 405, 410, 414, 451})
+
+
+def _non_retryable_http_status(exc: Exception) -> Optional[int]:
+  if isinstance(exc, requests.HTTPError) and exc.response is not None:
+    code = int(getattr(exc.response, "status_code", 0) or 0)
+    if code in NON_RETRYABLE_HTTP_STATUSES:
+      return code
+  return None
+
 CONTENT_TYPE_MAP = {
     ".mpd": "application/dash+xml",
     ".m4s": "video/iso.segment",
@@ -1106,11 +1116,13 @@ class TransferEngine:
     final_path = os.path.join(job_staging_dir, f"{task_id}.staged")
     part_path = f"{final_path}.part"
     last_err = ""
+    attempts_used = 0
 
     for attempt in range(1, max_retries + 1):
       if rt.stop_event.is_set():
         self._safe_remove(part_path)
         return None
+      attempts_used = attempt
 
       try:
         with session.get(
@@ -1160,6 +1172,14 @@ class TransferEngine:
         return None
       except Exception as exc:
         self._safe_remove(part_path)
+        perm_code = _non_retryable_http_status(exc)
+        if perm_code is not None:
+          last_err = (
+              f"Download attempt {attempt}/{max_retries} failed"
+              f" (permanent HTTP {perm_code}, not retried): {exc}"
+          )
+          logger.warning("Task %s (%s): %s", task_id, url, last_err)
+          break
         last_err = f"Download attempt {attempt}/{max_retries} failed: {exc}"
         logger.warning("Task %s (%s): %s", task_id, url, last_err)
         if attempt < max_retries:
@@ -1170,7 +1190,7 @@ class TransferEngine:
     enqueue_db({
         "task_id": task_id,
         "status": "failed",
-        "attempts": max_retries,
+        "attempts": attempts_used or max_retries,
         "last_error": last_err,
         "clear_local_path": True,
     })

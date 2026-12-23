@@ -251,6 +251,22 @@ class StateDB:
               f"ALTER TABLE manifests ADD COLUMN {m_col} INTEGER NOT NULL DEFAULT 0"
           )
 
+      # Expression index matching list_manifests() ORDER BY so large jobs avoid
+      # full-table scans & temp B-tree sorts on every UI poll.
+      conn.execute(
+          """
+          CREATE INDEX IF NOT EXISTS idx_manifests_job_rank ON manifests(
+            job_id,
+            (CASE
+              WHEN status = 'failed' OR failed_files > 0 THEN 0
+              WHEN status != 'parsed' OR (verified_files + skipped_files) < expected_files THEN 1
+              ELSE 2
+            END),
+            id
+          )
+          """
+      )
+
     # Backfill legacy manifests that already have tasks but zeroed expected_files
     self.backfill_manifest_counts()
 
@@ -1356,13 +1372,22 @@ class StateDB:
       limit: int = 100,
       offset: int = 0,
   ) -> Tuple[List[Dict[str, Any]], int]:
-    where_sql, params = self._manifest_where_clauses(
-        job_id, completeness if completeness != "all" else None, search
-    )
     conn = self._conn()
-    total = conn.execute(
-        f"SELECT COUNT(*) FROM manifests WHERE {where_sql}", params
-    ).fetchone()[0]
+    if completeness == "all" and not search:
+      j_row = conn.execute(
+          "SELECT total_manifests FROM jobs WHERE id = ?", (job_id,)
+      ).fetchone()
+      total = int(j_row["total_manifests"] or 0) if j_row else 0
+    else:
+      where_sql, params = self._manifest_where_clauses(
+          job_id, completeness if completeness != "all" else None, search
+      )
+      total = int(
+          conn.execute(
+              f"SELECT COUNT(*) FROM manifests WHERE {where_sql}", params
+          ).fetchone()[0]
+          or 0
+      )
     rows = self.list_manifests(
         job_id,
         limit=limit,
@@ -1370,7 +1395,7 @@ class StateDB:
         completeness=completeness if completeness != "all" else None,
         search=search,
     )
-    return rows, int(total or 0)
+    return rows, total
 
   def iter_manifest_report_rows(
       self, job_id: str, only_incomplete: bool = False
@@ -1803,10 +1828,51 @@ class StateDB:
       params.extend([pat, pat, pat, pat])
     where_sql = " AND ".join(where)
     conn = self._conn()
-    total = conn.execute(
-        f"SELECT COUNT(*) FROM tasks t LEFT JOIN manifests m ON t.manifest_id = m.id WHERE {where_sql}",
-        params,
-    ).fetchone()[0]
+    # O(1) count fast-path from jobs counters when no search or manifest filter is set
+    total: Optional[int] = None
+    if not search and manifest_id is None:
+      j_row = conn.execute(
+          """
+          SELECT
+            total_files, verified_files, skipped_files, failed_files,
+            archived_total_files, archived_verified_files, archived_skipped_files
+          FROM jobs WHERE id = ?
+          """,
+          (job_id,),
+      ).fetchone()
+      if j_row is not None:
+        if status is None or status == "all":
+          total = max(0, int(j_row["total_files"] or 0) - int(j_row["archived_total_files"] or 0))
+        elif status == "failed":
+          total = max(0, int(j_row["failed_files"] or 0))
+        elif status == "incomplete":
+          total = max(
+              0,
+              int(j_row["total_files"] or 0)
+              - int(j_row["verified_files"] or 0)
+              - int(j_row["skipped_files"] or 0),
+          )
+        elif status == "verified":
+          total = max(0, int(j_row["verified_files"] or 0) - int(j_row["archived_verified_files"] or 0))
+        elif status == "skipped":
+          total = max(0, int(j_row["skipped_files"] or 0) - int(j_row["archived_skipped_files"] or 0))
+    if total is None:
+      if search:
+        total = int(
+            conn.execute(
+                f"SELECT COUNT(*) FROM tasks t LEFT JOIN manifests m ON t.manifest_id = m.id WHERE {where_sql}",
+                params,
+            ).fetchone()[0]
+            or 0
+        )
+      else:
+        total = int(
+            conn.execute(
+                f"SELECT COUNT(*) FROM tasks t WHERE {where_sql}",
+                params,
+            ).fetchone()[0]
+            or 0
+        )
     rows = conn.execute(
         f"""
         SELECT t.*, m.url AS manifest_url
